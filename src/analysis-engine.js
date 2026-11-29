@@ -1,22 +1,24 @@
-
 const ENGINE_CONFIGS = Object.freeze({
   suishou: {
     label: '水匠',
     scriptPath: 'engine/sse42/yaneuraou.js',
     factoryName: 'YaneuraOu_sse42',
     evalDataPath: null,
+    threads: 1,
   },
   mini: {
     label: 'つようら王11mini',
     scriptPath: 'engine/tsuyouraou-mini/yaneuraou.js',
     factoryName: 'YaneuraOu_mini',
     evalDataPath: 'engine/tsuyouraou-mini/evaldata',
+    threads: 4,
   },
   micro: {
     label: 'つようら王11micro',
     scriptPath: 'engine/tsuyouraou-micro/yaneuraou.js',
     factoryName: 'YaneuraOu_micro',
     evalDataPath: 'engine/tsuyouraou-micro/evaldata',
+    threads: 4,
   },
 });
 
@@ -25,6 +27,9 @@ const TIMEOUT_MS = 30_000;
 const STOP_TIMEOUT_MS = 10_000;
 const EVAL_FILES = ['nn.bin', 'progress.bin', 'eval_options.txt', 'tag.json'];
 
+const sharedScriptLoads = new Map();
+const sharedEvalDataLoads = new Map();
+
 function getEngineId() {
   try {
     const saved = localStorage.getItem(ENGINE_STORAGE_KEY);
@@ -32,6 +37,85 @@ function getEngineId() {
   } catch {
     return 'suishou';
   }
+}
+
+function loadScriptShared(scriptUrl) {
+  if (sharedScriptLoads.has(scriptUrl)) {
+    return sharedScriptLoads.get(scriptUrl);
+  }
+
+  const loadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    let settled = false;
+    const timeoutId = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      script.remove();
+      reject(new Error('エンジンJavaScriptの読み込みが30秒でタイムアウトしました。'));
+    }, TIMEOUT_MS);
+
+    script.src = scriptUrl;
+    script.async = true;
+    script.onload = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      script.remove();
+      resolve();
+    };
+    script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      script.remove();
+      reject(new Error(`エンジンJavaScriptを読み込めませんでした: ${scriptUrl}`));
+    };
+    document.head.appendChild(script);
+  }).catch((error) => {
+    sharedScriptLoads.delete(scriptUrl);
+    throw error;
+  });
+
+  sharedScriptLoads.set(scriptUrl, loadPromise);
+  return loadPromise;
+}
+
+function loadEvalDataShared(evalDataPath) {
+  const baseHref = new URL(
+    `${import.meta.env.BASE_URL}${evalDataPath}`,
+    window.location.origin
+  ).href;
+
+  if (sharedEvalDataLoads.has(baseHref)) {
+    return sharedEvalDataLoads.get(baseHref);
+  }
+
+  const fetchPromise = (async () => {
+    const files = [];
+
+    for (const file of EVAL_FILES) {
+      const url = new URL(
+        `${import.meta.env.BASE_URL}${evalDataPath}/${file}`,
+        window.location.origin
+      ).href;
+      const response = await fetch(url, { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error(`評価ファイルの取得に失敗しました: ${file} (HTTP ${response.status})`);
+      }
+
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      if (bytes.length === 0) throw new Error(`評価ファイルが空です: ${file}`);
+      files.push({ file, bytes });
+    }
+
+    return files;
+  })().catch((error) => {
+    sharedEvalDataLoads.delete(baseHref);
+    throw error;
+  });
+
+  sharedEvalDataLoads.set(baseHref, fetchPromise);
+  return fetchPromise;
 }
 
 function parseInfo(line) {
@@ -73,8 +157,8 @@ function parseInfo(line) {
 
 /** 解析画面専用。importしただけではエンジンを起動しません。 */
 export class AnalysisEngine {
-  constructor({ onStatus = () => {}, onInfo = () => {} } = {}) {
-    this.engineId = getEngineId();
+  constructor({ engineId = getEngineId(), onStatus = () => {}, onInfo = () => {} } = {}) {
+    this.engineId = Object.hasOwn(ENGINE_CONFIGS, engineId) ? engineId : 'suishou';
     this.onStatus = onStatus;
     this.onInfo = onInfo;
     this.engine = null;
@@ -158,34 +242,7 @@ export class AnalysisEngine {
   }
 
   loadScript(scriptUrl) {
-    return new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      let settled = false;
-      const timeoutId = window.setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        script.remove();
-        reject(new Error('エンジンJavaScriptの読み込みが30秒でタイムアウトしました。'));
-      }, TIMEOUT_MS);
-
-      script.src = scriptUrl;
-      script.async = true;
-      script.onload = () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeoutId);
-        script.remove();
-        resolve();
-      };
-      script.onerror = () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeoutId);
-        script.remove();
-        reject(new Error(`エンジンJavaScriptを読み込めませんでした: ${scriptUrl}`));
-      };
-      document.head.appendChild(script);
-    });
+    return loadScriptShared(scriptUrl);
   }
 
   async loadEvalData(evalDataPath) {
@@ -199,18 +256,9 @@ export class AnalysisEngine {
       this.engine.FS.mkdir('/evaldata');
     }
 
-    for (const file of EVAL_FILES) {
-      const url = new URL(
-        `${import.meta.env.BASE_URL}${evalDataPath}/${file}`,
-        window.location.origin
-      ).href;
-      const response = await fetch(url, { cache: 'no-store' });
-      if (!response.ok) {
-        throw new Error(`評価ファイルの取得に失敗しました: ${file} (HTTP ${response.status})`);
-      }
+    const files = await loadEvalDataShared(evalDataPath);
 
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.length === 0) throw new Error(`評価ファイルが空です: ${file}`);
+    for (const { file, bytes } of files) {
       this.engine.FS.writeFile(`/evaldata/${file}`, bytes);
     }
   }
@@ -259,10 +307,11 @@ export class AnalysisEngine {
 
     if (this.phase === 'usi' && line === 'usiok') {
       this.phase = 'waiting-ready';
+      const config = ENGINE_CONFIGS[this.engineId];
       try {
         this.engine.postMessage('setoption name USI_Hash value 16');
-        if (ENGINE_CONFIGS[this.engineId].evalDataPath) {
-          this.engine.postMessage('setoption name Threads value 4');
+        this.engine.postMessage(`setoption name Threads value ${config.threads}`);
+        if (config.evalDataPath) {
           this.engine.postMessage('setoption name EvalDir value evaldata');
           this.engine.postMessage('setoption name FV_SCALE value 24');
           this.engine.postMessage('setoption name MinimumThinkingTime value 1');
@@ -285,7 +334,6 @@ export class AnalysisEngine {
     const search = this.search;
     if (!search) return;
 
-    
     if (line.startsWith('info ')) {
       const info = parseInfo(line);
 
@@ -411,4 +459,4 @@ export class AnalysisEngine {
   }
 }
 
-export { getEngineId };
+export { ENGINE_CONFIGS, getEngineId };
