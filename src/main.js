@@ -124,6 +124,8 @@ let selectedEngineId = loadSelectedEngineId();
 let gameStarted = false;
 let playerColor = savedAppSettings.playerColor;
 let engine = null;
+let engineMessageListener = null;
+let engineInitToken = 0;
 let engineReady = false;
 let aiThinking = false;
 let engineStage = 'loading';
@@ -139,6 +141,61 @@ let gamePaused = false;
 let pauseRequested = false;
 let resumeRequestedAfterInit = false;
 let pauseWatchdog = null;
+
+function isOutOfMemoryError(error) {
+  const text = String(error?.message || error || '');
+  return /out of memory|cannot enlarge memory|could not allocate|oom/i.test(text);
+}
+
+function terminateRawEngine(targetEngine, listener = null) {
+  if (!targetEngine) return;
+
+  try {
+    if (listener && typeof targetEngine.removeMessageListener === 'function') {
+      targetEngine.removeMessageListener(listener);
+    }
+  } catch {
+    // リスナー解除エラーは無視する
+  }
+
+  try {
+    if (typeof targetEngine.postMessage === 'function') {
+      targetEngine.postMessage('quit');
+    }
+  } catch {
+    // 終了コマンド送信エラーは無視する
+  }
+
+  try {
+    if (typeof targetEngine.terminate === 'function') {
+      targetEngine.terminate();
+    }
+  } catch {
+    // Worker破棄エラーは無視する
+  }
+}
+
+function disposeEngine() {
+  engineInitToken += 1;
+
+  if (pauseWatchdog !== null) {
+    clearTimeout(pauseWatchdog);
+    pauseWatchdog = null;
+  }
+
+  const currentEngine = engine;
+  const currentListener = engineMessageListener;
+  engine = null;
+  engineMessageListener = null;
+
+  terminateRawEngine(currentEngine, currentListener);
+
+  engineReady = false;
+  aiThinking = false;
+  pauseRequested = false;
+  ignoreNextBestmove = false;
+  engineStage = 'disposed';
+}
 function savePausedGameSession() {
   const session = {
     version: 1,
@@ -1232,6 +1289,7 @@ engineSelect.addEventListener('change', () => {
   return;
 }
 
+  disposeEngine();
   window.location.reload();
 });
 
@@ -1608,6 +1666,12 @@ window.addEventListener('unhandledrejection', (event) => {
 });
 
 async function connectEngine() {
+  if (engine) {
+    disposeEngine();
+  }
+
+  const currentInitToken = ++engineInitToken;
+
   try {
     addDiagnostic('エンジン接続処理開始');
     setEngineStatus('AIエンジン：JavaScript読み込み中...');
@@ -1654,6 +1718,10 @@ if (typeof window[engineConfig.factoryName] !== 'function') {
   });
 }
 
+if (currentInitToken !== engineInitToken) {
+  return;
+}
+
 const factoryType = typeof window[engineConfig.factoryName];
 
 addDiagnostic(
@@ -1670,6 +1738,7 @@ if (factoryType !== 'function') {
     addDiagnostic('WASM初期化開始');
 
     let timeoutId;
+    let createdEngine = null;
 
     try {
       const initPromise = window[engineConfig.factoryName]({
@@ -1688,7 +1757,7 @@ if (factoryType !== 'function') {
         }, 30000);
       });
 
-      engine = await Promise.race([
+      createdEngine = await Promise.race([
         initPromise,
         timeoutPromise
       ]);
@@ -1696,6 +1765,12 @@ if (factoryType !== 'function') {
       window.clearTimeout(timeoutId);
     }
 
+    if (currentInitToken !== engineInitToken) {
+      terminateRawEngine(createdEngine, null);
+      return;
+    }
+
+    engine = createdEngine;
     addDiagnostic('WASM初期化成功');
 
     if (engineConfig.evalDataPath) {
@@ -1726,6 +1801,10 @@ if (factoryType !== 'function') {
       cache: 'no-store',
     });
 
+    if (currentInitToken !== engineInitToken) {
+      return;
+    }
+
     if (!response.ok) {
       throw new Error(
         `評価ファイルの取得に失敗しました: ${file} (HTTP ${response.status})`
@@ -1733,6 +1812,10 @@ if (factoryType !== 'function') {
     }
 
     const bytes = new Uint8Array(await response.arrayBuffer());
+
+    if (currentInitToken !== engineInitToken) {
+      return;
+    }
 
     if (bytes.length === 0) {
       throw new Error(`評価ファイルが空です: ${file}`);
@@ -1746,10 +1829,14 @@ if (factoryType !== 'function') {
   }
 }
 
+    if (currentInitToken !== engineInitToken) {
+      return;
+    }
+
     engineStage = 'usi';
     addDiagnostic('USI応答の待機を開始');
 
-    engine.addMessageListener((line) => {
+    engineMessageListener = (line) => {
       const received = String(line).trim();
       console.log('[USI]', received);
 
@@ -1884,13 +1971,14 @@ if (factoryType !== 'function') {
         addDiagnostic(`AIの指し手を受信: ${usiMove}`);
         applyEngineMove(usiMove);
       }
-    });
+    };
+
+    engine.addMessageListener(engineMessageListener);
 
     engine.postMessage('usi');
     addDiagnostic('USIコマンド送信: usi');
   } catch (error) {
-    aiThinking = false;
-    engineReady = false;
+    disposeEngine();
     resumeRequestedAfterInit = false;
 
     const errorMessage =
@@ -1900,11 +1988,18 @@ if (factoryType !== 'function') {
 
     console.error('AIエンジン接続エラー:', error);
 
-    setEngineStatus(
-      `AIエンジン：接続失敗（${errorMessage}）`
-    );
+    if (isOutOfMemoryError(error)) {
+      setEngineStatus(
+        'AIエンジン：メモリ不足（out of memory）のため接続できませんでした。他のタブを閉じるか、軽量な「水匠」をお試しください。'
+      );
+      setAIStatus('メモリ不足により停止');
+    } else {
+      setEngineStatus(
+        `AIエンジン：接続失敗（${errorMessage}）`
+      );
+      setAIStatus('エンジン接続に失敗');
+    }
 
-    setAIStatus('エンジン接続に失敗');
     render();
   }
 }
@@ -1962,6 +2057,7 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
     try {
       sessionStorage.setItem(retryKey, '1');
       addDiagnostic('分離状態を回復するため、一度再読み込みします。');
+      disposeEngine();
       window.location.reload();
       return;
     } catch (error) {
@@ -1984,5 +2080,9 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
 
   render();
 }
+
+window.addEventListener('pagehide', () => {
+  disposeEngine();
+});
 
 void startEngineSafely();
