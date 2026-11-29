@@ -2,7 +2,9 @@ import "./analysis.css";
 import {
   AnalysisEngine,
   ENGINE_CONFIGS,
+  clearSharedEngineCaches,
   getEngineId,
+  isOutOfMemoryError,
 } from "./analysis-engine.js";
 import {
   AnalysisScheduler,
@@ -329,15 +331,37 @@ const engineStatus = document.querySelector("#analysis-engine-status");
 const analysisProgress = document.querySelector("#analysis-progress");
 engineSelect.value = getEngineId();
 
+function disposeEngineAt(workerIndex) {
+  const existing = enginePool[workerIndex];
+  enginePool[workerIndex] = null;
+
+  if (existing && typeof existing.dispose === "function") {
+    existing.dispose();
+  }
+}
+
+function disposeAllEngines() {
+  for (let index = 0; index < enginePool.length; index++) {
+    disposeEngineAt(index);
+  }
+  enginePool.length = 0;
+}
+
 function getOrCreateEngine(workerIndex, engineId) {
   const existing = enginePool[workerIndex];
 
   if (
     existing &&
+    !existing.disposed &&
     existing.phase !== "error" &&
+    existing.phase !== "disposed" &&
     existing.engineId === engineId
   ) {
     return existing;
+  }
+
+  if (existing) {
+    disposeEngineAt(workerIndex);
   }
 
   const engine = new AnalysisEngine({
@@ -758,6 +782,8 @@ engineSelect.addEventListener("change", () => {
     return;
   }
 
+  disposeAllEngines();
+  clearSharedEngineCaches();
   window.location.reload();
 });
 
@@ -811,6 +837,11 @@ clearButton.addEventListener("click", () => {
   stopAnalysisButton.disabled = true;
 
   updateNavigation();
+
+  if (!state.analysisRunning) {
+    disposeAllEngines();
+    clearSharedEngineCaches();
+  }
 
   showNotice("入力と読み込んだ棋譜をクリアしました。");
 });
@@ -1336,6 +1367,13 @@ async function startAnalysis() {
         getOrCreateEngine(workerIndex, engineId),
       analyzePosition: (engine, position, context) =>
         analyzeSinglePosition(engine, position, thinkSeconds, context),
+      disposeWorker: (engine, workerIndex) => {
+        if (enginePool[workerIndex] === engine) {
+          disposeEngineAt(workerIndex);
+        } else if (engine && typeof engine.dispose === "function") {
+          engine.dispose();
+        }
+      },
       onWorkerEvent: (event) => {
         if (event.type === "worker-ready") {
           readyWorkers.add(event.workerIndex);
@@ -1378,8 +1416,16 @@ async function startAnalysis() {
   } catch (error) {
     flushRender();
     console.error("棋譜解析エラー:", error);
-    engineStatus.textContent =
-      `解析エラー：${error?.message || String(error)}`;
+
+    if (isOutOfMemoryError(error)) {
+      disposeAllEngines();
+      clearSharedEngineCaches();
+      engineStatus.textContent =
+        "解析エラー：メモリ不足（out of memory）が発生しました。他のタブを閉じるか、軽量な「水匠」へ切り替えてお試しください。";
+    } else {
+      engineStatus.textContent =
+        `解析エラー：${error?.message || String(error)}`;
+    }
   } finally {
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
@@ -1412,7 +1458,26 @@ stopAnalysisButton.addEventListener("click", async () => {
     }
   } catch (error) {
     console.error("解析停止エラー:", error);
+  } finally {
+    for (let index = 0; index < enginePool.length; index++) {
+      const pooled = enginePool[index];
+      if (pooled && (pooled.phase === "error" || pooled.disposed)) {
+        disposeEngineAt(index);
+      }
+    }
   }
+});
+
+window.addEventListener("pagehide", () => {
+  if (activeScheduler) {
+    try {
+      void activeScheduler.stop();
+    } catch {
+      // ページ離脱時の停止エラーは無視する
+    }
+  }
+  disposeAllEngines();
+  clearSharedEngineCaches();
 });
 
 function restoreAnalysisPageState() {
