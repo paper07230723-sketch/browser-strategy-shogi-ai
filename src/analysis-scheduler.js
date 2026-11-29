@@ -165,6 +165,7 @@ export class AnalysisScheduler {
     workerCount = SINGLE_WORKER_COUNT,
     createWorker,
     analyzePosition,
+    disposeWorker = null,
     onProgress = () => {},
     onWorkerEvent = () => {},
   }) {
@@ -196,6 +197,8 @@ export class AnalysisScheduler {
 
     this.createWorker = createWorker;
     this.analyzePosition = analyzePosition;
+    this.disposeWorker =
+      typeof disposeWorker === 'function' ? disposeWorker : null;
     this.onProgress = onProgress;
     this.onWorkerEvent = onWorkerEvent;
 
@@ -218,6 +221,26 @@ export class AnalysisScheduler {
     this.workDonePromise = new Promise((resolve) => {
       this._resolveWorkDone = resolve;
     });
+  }
+
+  disposeWorkerSafely(workerState) {
+    if (!workerState || workerState.disposed) return;
+
+    const instance = workerState.instance;
+    workerState.disposed = true;
+    workerState.instance = null;
+
+    if (!instance) return;
+
+    try {
+      if (this.disposeWorker) {
+        this.disposeWorker(instance, workerState.index);
+      } else if (typeof instance.dispose === 'function') {
+        instance.dispose();
+      }
+    } catch {
+      // 破棄処理での例外でスケジューラを止めない
+    }
   }
 
   wakeWaiters() {
@@ -282,6 +305,7 @@ export class AnalysisScheduler {
 
     workerState.status = 'failed';
     workerState.error = error;
+    this.disposeWorkerSafely(workerState);
 
     try {
       this.onWorkerEvent({
@@ -308,6 +332,7 @@ export class AnalysisScheduler {
       instance: null,
       status: 'initializing',
       error: null,
+      disposed: false,
     };
 
     this.workers.set(workerIndex, workerState);
@@ -315,8 +340,12 @@ export class AnalysisScheduler {
     let worker;
 
     try {
+      const createPromise = Promise.resolve().then(() =>
+        this.createWorker(workerIndex)
+      );
+
       const createResult = await Promise.race([
-        Promise.resolve().then(() => this.createWorker(workerIndex)),
+        createPromise,
         this.cancelPromise.then(() => ({ __cancelled: true })),
         this.workDonePromise.then(() => ({ __workDone: true })),
       ]);
@@ -327,6 +356,13 @@ export class AnalysisScheduler {
         createResult?.__workDone
       ) {
         workerState.status = this.cancelled ? 'stopped' : 'done';
+        createPromise
+          .then((lateWorker) => {
+            if (!lateWorker) return;
+            workerState.instance = lateWorker;
+            this.disposeWorkerSafely(workerState);
+          })
+          .catch(() => {});
         return;
       }
 
@@ -346,11 +382,13 @@ export class AnalysisScheduler {
 
       if (initResult.cancelled || this.cancelled) {
         workerState.status = 'stopped';
+        this.disposeWorkerSafely(workerState);
         return;
       }
 
       if (initResult.workDone) {
         workerState.status = 'done';
+        this.disposeWorkerSafely(workerState);
         return;
       }
 
@@ -361,6 +399,7 @@ export class AnalysisScheduler {
     } catch (error) {
       if (this.cancelled) {
         workerState.status = 'stopped';
+        this.disposeWorkerSafely(workerState);
         return;
       }
 
