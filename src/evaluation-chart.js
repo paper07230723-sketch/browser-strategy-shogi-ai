@@ -1,4 +1,3 @@
-
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const CHART_WIDTH = 640;
@@ -196,8 +195,9 @@ export function createEvaluationChart({
     svg.appendChild(label);
   }
 
-  // 評価値の折れ線。評価値を取得できない局面では線を分割する。
+  // 評価値の折れ線。評価値を取得できない局面および手数が連続しない箇所では線を分割する。
   let currentSegment = [];
+  let previousPly = null;
 
   const drawSegment = () => {
     if (currentSegment.length >= 2) {
@@ -230,12 +230,18 @@ export function createEvaluationChart({
 
     if (!point) {
       drawSegment();
+      previousPly = null;
       continue;
+    }
+
+    if (previousPly !== null && result.ply !== previousPly + 1) {
+      drawSegment();
     }
 
     point.x = xPosition(result.ply);
     points.push({ result, point });
     currentSegment.push(point);
+    previousPly = result.ply;
   }
 
   drawSegment();
@@ -311,7 +317,6 @@ export function createEvaluationChart({
     svg.appendChild(marker);
   }
 
-  
   // グラフ内のタップ位置に対応する手数へ移動する。
   svg.addEventListener("click", (event) => {
     // 既存のマーカークリック処理を優先する。
@@ -356,7 +361,6 @@ export function createEvaluationChart({
     }
   });
 
-
   // 現在の手数に合わせて垂直線を更新する。
   card.setCurrentPly = (ply) => {
     const currentPly = Number(ply);
@@ -379,9 +383,7 @@ export function createEvaluationChart({
 
   card.setCurrentPly(0);
 
-
   card.append(heading, legend, svg);
 
   return card;
-
 }
