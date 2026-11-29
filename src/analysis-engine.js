@@ -30,6 +30,43 @@ const EVAL_FILES = ['nn.bin', 'progress.bin', 'eval_options.txt', 'tag.json'];
 const sharedScriptLoads = new Map();
 const sharedEvalDataLoads = new Map();
 
+function isOutOfMemoryError(error) {
+  const text = String(error?.message || error || '');
+  return /out of memory|cannot enlarge memory|could not allocate|oom/i.test(text);
+}
+
+function clearSharedEngineCaches() {
+  sharedEvalDataLoads.clear();
+}
+
+function cleanupEngineInstance(engine, messageListener) {
+  if (!engine) return;
+
+  try {
+    if (messageListener && typeof engine.removeMessageListener === 'function') {
+      engine.removeMessageListener(messageListener);
+    }
+  } catch {
+    // 破棄時のリスナー解除失敗は無視する
+  }
+
+  try {
+    if (typeof engine.postMessage === 'function') {
+      engine.postMessage('quit');
+    }
+  } catch {
+    // 終了コマンド送信失敗時もterminateを試みる
+  }
+
+  try {
+    if (typeof engine.terminate === 'function') {
+      engine.terminate();
+    }
+  } catch {
+    // Worker破棄失敗は無視する
+  }
+}
+
 function getEngineId() {
   try {
     const saved = localStorage.getItem(ENGINE_STORAGE_KEY);
@@ -162,7 +199,9 @@ export class AnalysisEngine {
     this.onStatus = onStatus;
     this.onInfo = onInfo;
     this.engine = null;
+    this.messageListener = null;
     this.ready = false;
+    this.disposed = false;
     this.phase = 'idle';
     this.initializing = null;
     this.handshake = null;
@@ -170,6 +209,8 @@ export class AnalysisEngine {
   }
 
   report(stage, message = '') {
+    if (this.disposed) return;
+
     try {
       this.onStatus({ stage, message, engineId: this.engineId });
     } catch (error) {
@@ -178,6 +219,9 @@ export class AnalysisEngine {
   }
 
   initialize() {
+    if (this.disposed) {
+      return Promise.reject(new Error('エンジンは破棄済みです。'));
+    }
     if (this.ready) return Promise.resolve();
     if (this.initializing) return this.initializing;
     if (this.phase === 'error') {
@@ -185,9 +229,16 @@ export class AnalysisEngine {
     }
 
     this.initializing = this.initializeInternal().catch((error) => {
-      this.phase = 'error';
+      cleanupEngineInstance(this.engine, this.messageListener);
+      this.engine = null;
+      this.messageListener = null;
       this.ready = false;
-      this.report('error', error?.message || String(error));
+
+      if (!this.disposed) {
+        this.phase = 'error';
+        this.report('error', error?.message || String(error));
+      }
+
       throw error;
     }).finally(() => {
       this.initializing = null;
@@ -212,17 +263,28 @@ export class AnalysisEngine {
       await this.loadScript(scriptUrl);
     }
 
+    if (this.disposed) {
+      throw new Error('エンジン初期化中に破棄されました。');
+    }
+
     const factory = window[config.factoryName];
     if (typeof factory !== 'function') {
       throw new Error('エンジン初期化関数が見つかりません。');
     }
 
     this.report('loading-wasm', `${config.label}のWASMを初期化しています。`);
-    this.engine = await this.withTimeout(
+    const createdEngine = await this.withTimeout(
       factory({ locateFile: (file) => new URL(file, scriptUrl).href }),
       TIMEOUT_MS,
       'WASMの初期化が30秒以内に完了しませんでした。'
     );
+
+    if (this.disposed) {
+      cleanupEngineInstance(createdEngine, null);
+      throw new Error('エンジン初期化中に破棄されました。');
+    }
+
+    this.engine = createdEngine;
 
     if (typeof this.engine?.postMessage !== 'function' || typeof this.engine?.addMessageListener !== 'function') {
       throw new Error('エンジンとのUSI通信機能を利用できません。');
@@ -233,9 +295,19 @@ export class AnalysisEngine {
       await this.loadEvalData(config.evalDataPath);
     }
 
-    this.engine.addMessageListener((line) => this.handleMessage(line));
+    if (this.disposed) {
+      throw new Error('エンジン初期化中に破棄されました。');
+    }
+
+    this.messageListener = (line) => this.handleMessage(line);
+    this.engine.addMessageListener(this.messageListener);
     this.report('handshake', 'USI通信を初期化しています。');
     await this.startHandshake();
+
+    if (this.disposed) {
+      throw new Error('エンジン初期化中に破棄されました。');
+    }
+
     this.ready = true;
     this.phase = 'idle';
     this.report('ready', `${config.label}の準備が完了しました。`);
@@ -275,7 +347,9 @@ export class AnalysisEngine {
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
         this.handshake = null;
-        this.phase = 'error';
+        if (!this.disposed) {
+          this.phase = 'error';
+        }
         reject(new Error('USI初期化の応答が30秒以内に返りませんでした。'));
       }, TIMEOUT_MS);
 
@@ -296,14 +370,14 @@ export class AnalysisEngine {
       try {
         this.engine.postMessage('usi');
       } catch (error) {
-        this.handshake.reject(error);
+        this.handshake?.reject(error);
       }
     });
   }
 
   handleMessage(rawLine) {
     const line = String(rawLine).trim();
-    if (!line || this.phase === 'error') return;
+    if (!line || this.disposed || this.phase === 'error' || this.phase === 'disposed') return;
 
     if (this.phase === 'usi' && line === 'usiok') {
       this.phase = 'waiting-ready';
@@ -376,7 +450,7 @@ export class AnalysisEngine {
   }
 
   analyze(positionCommand, thinkSeconds, { onInfo = this.onInfo } = {}) {
-    if (!this.ready || this.phase !== 'idle') {
+    if (this.disposed || !this.ready || this.phase !== 'idle') {
       return Promise.reject(new Error('解析エンジンの準備が完了していません。'));
     }
     if (typeof positionCommand !== 'string' || !/^position\s+(?:startpos|sfen)\b/.test(positionCommand.trim())) {
@@ -422,7 +496,7 @@ export class AnalysisEngine {
   }
 
   requestStop(search, message) {
-    if (this.search !== search) return;
+    if (this.disposed || this.search !== search) return;
     window.clearTimeout(search.timeoutId);
     search.cancelled = true;
     this.report('stopping', message);
@@ -433,17 +507,17 @@ export class AnalysisEngine {
       return;
     }
     search.stopTimer = window.setTimeout(() => {
-      if (this.search !== search) return;
-      this.search = null;
-      this.ready = false;
-      this.phase = 'error';
-      search.reject(new Error('エンジンが停止応答を返しませんでした。解析画面を開き直してください。'));
+      if (this.disposed || this.search !== search) return;
+      this.failSearch(
+        search,
+        new Error('エンジンが停止応答を返しませんでした。解析画面を開き直してください。')
+      );
     }, STOP_TIMEOUT_MS);
   }
 
   stop() {
     const search = this.search;
-    if (!search) return Promise.resolve(null);
+    if (!search || this.disposed) return Promise.resolve(null);
     this.requestStop(search, '解析を停止しています。');
     return search.promise;
   }
@@ -455,8 +529,50 @@ export class AnalysisEngine {
     this.search = null;
     this.ready = false;
     this.phase = 'error';
+    cleanupEngineInstance(this.engine, this.messageListener);
+    this.engine = null;
+    this.messageListener = null;
     search.reject(error);
+  }
+
+  dispose(reason = 'エンジンを破棄しました。') {
+    if (this.disposed) return;
+
+    this.disposed = true;
+    this.ready = false;
+    this.phase = 'disposed';
+
+    if (this.handshake) {
+      const handshake = this.handshake;
+      this.handshake = null;
+      handshake.reject(new Error(reason));
+    }
+
+    if (this.search) {
+      const search = this.search;
+      this.search = null;
+      window.clearTimeout(search.timeoutId);
+      window.clearTimeout(search.stopTimer);
+      search.cancelled = true;
+      search.resolve({
+        bestmove: null,
+        ponder: null,
+        cancelled: true,
+        info: search.lastInfo,
+        raw: '',
+      });
+    }
+
+    cleanupEngineInstance(this.engine, this.messageListener);
+    this.engine = null;
+    this.messageListener = null;
+    this.initializing = null;
   }
 }
 
-export { ENGINE_CONFIGS, getEngineId };
+export {
+  ENGINE_CONFIGS,
+  clearSharedEngineCaches,
+  getEngineId,
+  isOutOfMemoryError,
+};
