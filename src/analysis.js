@@ -57,6 +57,7 @@ const state = {
 
 const enginePool = [];
 let activeScheduler = null;
+let activeAnalysisSession = null;
 let evaluationChart = null;
 
 const element = (tag, className, text) => {
@@ -742,6 +743,11 @@ lastButton.addEventListener("click", () => {
 loadButton.addEventListener("click", loadKifu);
 
 engineSelect.addEventListener("change", () => {
+  if (state.analysisRunning) {
+    engineSelect.value = getEngineId();
+    return;
+  }
+
   const previousEngineId = getEngineId();
   const nextEngineId = engineSelect.value;
 
@@ -752,39 +758,20 @@ engineSelect.addEventListener("change", () => {
 
   if (nextEngineId === previousEngineId) return;
 
-  const reloadState = {
-    version: 1,
-    inputText: input.value,
-    loadedKifuText: state.loadedKifuText,
-    wasLoaded: Boolean(state.record),
-    thinkTime: thinkTimeSelect.value,
-  };
-
   try {
-    sessionStorage.setItem(
-      ANALYSIS_RELOAD_STATE_KEY,
-      JSON.stringify(reloadState)
-    );
-
     localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
   } catch (error) {
-    try {
-      sessionStorage.removeItem(ANALYSIS_RELOAD_STATE_KEY);
-    } catch {
-      // 保存領域を利用できない場合は無視する。
-    }
-
     engineSelect.value = previousEngineId;
-
     engineStatus.textContent =
       `エンジン設定を保存できませんでした：${error?.message || String(error)}`;
-
     return;
   }
 
   disposeAllEngines();
   clearSharedEngineCaches();
-  window.location.reload();
+
+  engineStatus.textContent =
+    `使用するエンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。`;
 });
 
 // 入力のクリア
@@ -1330,89 +1317,243 @@ async function startAnalysis() {
     });
   };
 
-  try {
-    const positions = collectAnalysisPositions();
-    const thinkSeconds = Number(thinkTimeSelect.value);
-    const engineId = getEngineId();
-    const engineConfig = ENGINE_CONFIGS[engineId];
+  const positions = collectAnalysisPositions();
+  const thinkSeconds = Number(thinkTimeSelect.value);
+  const engineId = getEngineId();
+  const engineConfig = ENGINE_CONFIGS[engineId];
 
-    const decision = determineWorkerCount({
-      threads: engineConfig.threads,
-      positionCount: positions.length,
-    });
+  const decision = determineWorkerCount({
+    threads: engineConfig.threads,
+    positionCount: positions.length,
+  });
 
-    let completedCount = 0;
-    const readyWorkers = new Set();
-    const failedWorkers = new Set();
+  const session = {
+    positions,
+    thinkSeconds,
+    engineId,
+    decision,
+    resultsByPly: new Map(),
+    pausedForBackground: false,
+    interruptedByBackground: false,
+    userCancelled: false,
+    visibilityWaiters: new Set(),
+    wakeVisibilityWaiters() {
+      for (const resolve of this.visibilityWaiters) {
+        resolve();
+      }
+      this.visibilityWaiters.clear();
+    },
+    waitUntilVisibleOrCancelled() {
+      if (this.userCancelled || document.visibilityState !== "hidden") {
+        return Promise.resolve();
+      }
 
-    const refreshStatusLine = () => {
-      if (state.analysisCancelled) return;
-
-      engineStatus.textContent = formatActiveStatus(decision, {
-        completedCount,
-        totalCount: positions.length,
-        readyCount: readyWorkers.size,
-        failedCount: failedWorkers.size,
+      return new Promise((resolve) => {
+        this.visibilityWaiters.add(resolve);
       });
-    };
+    },
+  };
 
-    refreshStatusLine();
-    analysisProgress.textContent =
-      `進捗：0 / ${positions.length} 局面`;
+  activeAnalysisSession = session;
 
-    const scheduler = new AnalysisScheduler({
-      positions,
-      workerCount: decision.workerCount,
-      createWorker: (workerIndex) =>
-        getOrCreateEngine(workerIndex, engineId),
-      analyzePosition: (engine, position, context) =>
-        analyzeSinglePosition(engine, position, thinkSeconds, context),
-      disposeWorker: (engine, workerIndex) => {
-        if (enginePool[workerIndex] === engine) {
-          disposeEngineAt(workerIndex);
-        } else if (engine && typeof engine.dispose === "function") {
-          engine.dispose();
+  const mergeResults = (results) => {
+    if (!Array.isArray(results)) return;
+    for (const item of results) {
+      if (item && Number.isInteger(item.ply)) {
+        session.resultsByPly.set(item.ply, item);
+      }
+    }
+  };
+
+  const getSortedSessionResults = () =>
+    Array.from(session.resultsByPly.values()).sort((a, b) => a.ply - b.ply);
+
+  try {
+    let totalFailedWorkers = 0;
+    let finalSummary = null;
+
+    analysisProgress.textContent = `進捗：0 / ${positions.length} 局面`;
+
+    while (!session.userCancelled) {
+      const remainingPositions = positions.filter(
+        (pos) => !session.resultsByPly.has(pos.ply)
+      );
+
+      if (remainingPositions.length === 0) {
+        finalSummary = {
+          completedCount: session.resultsByPly.size,
+          totalCount: positions.length,
+          failedWorkers: totalFailedWorkers,
+          cancelled: false,
+        };
+        break;
+      }
+
+      if (document.visibilityState === "hidden") {
+        session.pausedForBackground = true;
+        engineStatus.textContent =
+          `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${positions.length}局面 · 画面に戻ると再開します）。`;
+        await session.waitUntilVisibleOrCancelled();
+        session.pausedForBackground = false;
+        if (session.userCancelled) break;
+      }
+
+      const runDecision = determineWorkerCount({
+        threads: engineConfig.threads,
+        positionCount: remainingPositions.length,
+      });
+
+      let completedCount = session.resultsByPly.size;
+      const readyWorkers = new Set();
+      const failedWorkers = new Set();
+
+      const refreshStatusLine = () => {
+        if (session.userCancelled || session.pausedForBackground) return;
+
+        engineStatus.textContent = formatActiveStatus(runDecision, {
+          completedCount,
+          totalCount: positions.length,
+          readyCount: readyWorkers.size,
+          failedCount: failedWorkers.size,
+        });
+      };
+
+      session.interruptedByBackground = false;
+      refreshStatusLine();
+
+      const scheduler = new AnalysisScheduler({
+        positions: remainingPositions,
+        workerCount: runDecision.workerCount,
+        createWorker: (workerIndex) =>
+          getOrCreateEngine(workerIndex, engineId),
+        analyzePosition: (engine, position, context) =>
+          analyzeSinglePosition(engine, position, thinkSeconds, context),
+        disposeWorker: (engine, workerIndex) => {
+          if (enginePool[workerIndex] === engine) {
+            disposeEngineAt(workerIndex);
+          } else if (engine && typeof engine.dispose === "function") {
+            engine.dispose();
+          }
+        },
+        onWorkerEvent: (event) => {
+          if (event.type === "worker-ready") {
+            readyWorkers.add(event.workerIndex);
+          } else if (event.type === "worker-failed") {
+            readyWorkers.delete(event.workerIndex);
+            failedWorkers.add(event.workerIndex);
+          }
+
+          refreshStatusLine();
+        },
+        onProgress: ({ results }) => {
+          mergeResults(results);
+          completedCount = session.resultsByPly.size;
+          state.analysisResults = getSortedSessionResults();
+          latestProgressText =
+            `進捗：${completedCount} / ${positions.length} 局面`;
+
+          refreshStatusLine();
+          scheduleRender();
+        },
+      });
+
+      activeScheduler = scheduler;
+
+      let summary = null;
+      try {
+        summary = await scheduler.run();
+      } catch (runError) {
+        activeScheduler = null;
+
+        const interruptedByBg =
+          !session.userCancelled &&
+          !isOutOfMemoryError(runError) &&
+          (session.interruptedByBackground ||
+            session.pausedForBackground ||
+            document.visibilityState === "hidden");
+
+        if (!interruptedByBg) {
+          throw runError;
         }
-      },
-      onWorkerEvent: (event) => {
-        if (event.type === "worker-ready") {
-          readyWorkers.add(event.workerIndex);
-        } else if (event.type === "worker-failed") {
-          readyWorkers.delete(event.workerIndex);
-          failedWorkers.add(event.workerIndex);
+
+        session.interruptedByBackground = false;
+        disposeAllEngines();
+        clearSharedEngineCaches();
+
+        if (document.visibilityState === "hidden") {
+          session.pausedForBackground = true;
+          engineStatus.textContent =
+            `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${positions.length}局面 · 画面に戻ると再開します）。`;
+          await session.waitUntilVisibleOrCancelled();
+          session.pausedForBackground = false;
+        } else {
+          engineStatus.textContent =
+            `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${positions.length}局面）...`;
         }
+        continue;
+      }
 
-        refreshStatusLine();
-      },
-      onProgress: ({
-        completedCount: nextCompleted,
-        totalCount,
-        results,
-      }) => {
-        completedCount = nextCompleted;
-        state.analysisResults = results;
-        latestProgressText =
-          `進捗：${completedCount} / ${totalCount} 局面`;
+      activeScheduler = null;
+      mergeResults(summary.results);
+      state.analysisResults = getSortedSessionResults();
+      totalFailedWorkers += summary.failedWorkers || 0;
 
-        refreshStatusLine();
-        scheduleRender();
-      },
-    });
+      if (session.userCancelled) {
+        finalSummary = {
+          completedCount: session.resultsByPly.size,
+          totalCount: positions.length,
+          failedWorkers: totalFailedWorkers,
+          cancelled: true,
+        };
+        break;
+      }
 
-    activeScheduler = scheduler;
+      if (session.interruptedByBackground || session.pausedForBackground) {
+        session.interruptedByBackground = false;
+        disposeAllEngines();
+        clearSharedEngineCaches();
 
-    const summary = await scheduler.run();
+        if (document.visibilityState === "hidden") {
+          session.pausedForBackground = true;
+          engineStatus.textContent =
+            `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${positions.length}局面 · 画面に戻ると再開します）。`;
+          await session.waitUntilVisibleOrCancelled();
+          session.pausedForBackground = false;
+        } else {
+          engineStatus.textContent =
+            `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${positions.length}局面）...`;
+        }
+        continue;
+      }
 
-    state.analysisResults = summary.results;
+      finalSummary = {
+        completedCount: session.resultsByPly.size,
+        totalCount: positions.length,
+        failedWorkers: totalFailedWorkers,
+        cancelled: summary.cancelled,
+      };
+      break;
+    }
+
+    if (!finalSummary) {
+      finalSummary = {
+        completedCount: session.resultsByPly.size,
+        totalCount: positions.length,
+        failedWorkers: totalFailedWorkers,
+        cancelled: session.userCancelled,
+      };
+    }
+
+    state.analysisResults = getSortedSessionResults();
     latestProgressText =
-      `進捗：${summary.completedCount} / ${summary.totalCount} 局面`;
+      `進捗：${finalSummary.completedCount} / ${finalSummary.totalCount} 局面`;
 
-    if (summary.results.length > 0) {
+    if (state.analysisResults.length > 0) {
       dirtyRender = true;
     }
 
     flushRender();
-    engineStatus.textContent = formatCompletedStatus(decision, summary);
+    engineStatus.textContent = formatCompletedStatus(decision, finalSummary);
   } catch (error) {
     flushRender();
     console.error("棋譜解析エラー:", error);
@@ -1432,6 +1573,9 @@ async function startAnalysis() {
       rafId = null;
     }
 
+    if (activeAnalysisSession === session) {
+      activeAnalysisSession = null;
+    }
     activeScheduler = null;
     state.analysisRunning = false;
     startAnalysisButton.disabled = !state.record;
@@ -1449,6 +1593,11 @@ stopAnalysisButton.addEventListener("click", async () => {
   if (!state.analysisRunning) return;
 
   state.analysisCancelled = true;
+  if (activeAnalysisSession) {
+    activeAnalysisSession.userCancelled = true;
+    activeAnalysisSession.pausedForBackground = false;
+    activeAnalysisSession.wakeVisibilityWaiters();
+  }
   stopAnalysisButton.disabled = true;
   engineStatus.textContent = "解析を停止しています。";
 
@@ -1468,7 +1617,54 @@ stopAnalysisButton.addEventListener("click", async () => {
   }
 });
 
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    const session = activeAnalysisSession;
+    if (state.analysisRunning && session && !session.userCancelled) {
+      session.interruptedByBackground = true;
+      session.pausedForBackground = true;
+      engineStatus.textContent =
+        `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${session.positions.length}局面 · 画面に戻ると再開します）。`;
+
+      if (activeScheduler) {
+        try {
+          void activeScheduler.stop();
+        } catch {
+          // バックグラウンド移行時の停止エラーは無視する
+        }
+      }
+
+      disposeAllEngines();
+      clearSharedEngineCaches();
+      return;
+    }
+
+    if (!state.analysisRunning && enginePool.length > 0) {
+      disposeAllEngines();
+      clearSharedEngineCaches();
+    }
+    return;
+  }
+
+  if (document.visibilityState === "visible") {
+    const session = activeAnalysisSession;
+    if (session) {
+      session.pausedForBackground = false;
+      if (!session.userCancelled && session.interruptedByBackground) {
+        engineStatus.textContent =
+          `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${session.positions.length}局面）...`;
+      }
+      session.wakeVisibilityWaiters();
+    }
+  }
+});
+
 window.addEventListener("pagehide", () => {
+  if (activeAnalysisSession) {
+    activeAnalysisSession.userCancelled = true;
+    activeAnalysisSession.pausedForBackground = false;
+    activeAnalysisSession.wakeVisibilityWaiters();
+  }
   if (activeScheduler) {
     try {
       void activeScheduler.stop();
