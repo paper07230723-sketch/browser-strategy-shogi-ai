@@ -31,6 +31,7 @@
 
   let engineInstance = null;
   let loadedScriptUrl = null;
+  let loadedFactoryName = null;
   let disposed = false;
 
   function isNestedWorkerError(error) {
@@ -78,25 +79,54 @@
   }
 
   function terminateEngineInstance() {
-    if (!engineInstance) return;
     const target = engineInstance;
     engineInstance = null;
 
-    try {
-      if (typeof target.postMessage === 'function') {
-        target.postMessage('quit');
+    if (target) {
+      try {
+        if (typeof target.terminate === 'function') {
+          target.terminate();
+        } else if (typeof target.postMessage === 'function') {
+          target.postMessage('quit');
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+
+      for (const prop of [
+        'wasmMemory',
+        'buffer',
+        'HEAP8',
+        'HEAP16',
+        'HEAP32',
+        'HEAPU8',
+        'HEAPU16',
+        'HEAPU32',
+        'HEAPF32',
+        'HEAPF64',
+        'FS',
+        'PThread',
+        'asm',
+      ]) {
+        try {
+          if (prop in target) {
+            target[prop] = null;
+          }
+        } catch {
+          // ignore read-only module properties
+        }
+      }
     }
 
-    try {
-      if (typeof target.terminate === 'function') {
-        target.terminate();
+    if (loadedFactoryName) {
+      try {
+        self[loadedFactoryName] = undefined;
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+      loadedFactoryName = null;
     }
+    loadedScriptUrl = null;
   }
 
   async function loadEvalFiles(evalDataBaseUrl) {
@@ -166,6 +196,7 @@
       postStage('loading-script', 'エンジンのJavaScriptを読み込んでいます。');
       importScripts(scriptUrl);
       loadedScriptUrl = scriptUrl;
+      loadedFactoryName = factoryName;
     }
 
     if (disposed) return;
@@ -279,6 +310,14 @@
     if (data.type === 'dispose') {
       disposed = true;
       terminateEngineInstance();
+      try {
+        self.postMessage({
+          type: 'disposed',
+          requestId: data.requestId ?? null,
+        });
+      } catch {
+        // ignore
+      }
       try {
         self.close();
       } catch {
