@@ -15,12 +15,12 @@ on:
       pthread_pool_size:
         description: 'Emscripten PTHREAD_POOL_SIZE (recommended: 6-8 for Threads=4)'
         required: true
-        default: '8'
+        default: '5'
         type: string
       stack_size_mb:
         description: 'STACK_SIZE and DEFAULT_PTHREAD_STACK_SIZE in MiB (recommended: 4-8)'
         required: true
-        default: '8'
+        default: '4'
         type: string
       max_memory_mb:
         description: 'MAXIMUM_MEMORY in MiB (recommended: 512)'
