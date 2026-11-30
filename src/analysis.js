@@ -332,20 +332,31 @@ const engineStatus = document.querySelector("#analysis-engine-status");
 const analysisProgress = document.querySelector("#analysis-progress");
 engineSelect.value = getEngineId();
 
+let pendingDisposePromise = Promise.resolve();
+
 function disposeEngineAt(workerIndex) {
   const existing = enginePool[workerIndex];
   enginePool[workerIndex] = null;
 
-  if (existing && typeof existing.dispose === "function") {
+  if (!existing) return Promise.resolve();
+
+  if (typeof existing.disposeAsync === "function") {
+    return existing.disposeAsync().catch(() => {});
+  }
+  if (typeof existing.dispose === "function") {
     existing.dispose();
   }
+  return Promise.resolve();
 }
 
 function disposeAllEngines() {
+  const tasks = [];
   for (let index = 0; index < enginePool.length; index++) {
-    disposeEngineAt(index);
+    tasks.push(disposeEngineAt(index));
   }
   enginePool.length = 0;
+  pendingDisposePromise = Promise.allSettled(tasks).then(() => {});
+  return pendingDisposePromise;
 }
 
 function getOrCreateEngine(workerIndex, engineId) {
@@ -1373,6 +1384,7 @@ async function startAnalysis() {
     let finalSummary = null;
 
     analysisProgress.textContent = `進捗：0 / ${positions.length} 局面`;
+    await pendingDisposePromise;
 
     while (!session.userCancelled) {
       const remainingPositions = positions.filter(
@@ -1477,7 +1489,7 @@ async function startAnalysis() {
         }
 
         session.interruptedByBackground = false;
-        disposeAllEngines();
+        await disposeAllEngines();
         clearSharedEngineCaches();
 
         if (document.visibilityState === "hidden") {
@@ -1489,6 +1501,7 @@ async function startAnalysis() {
         } else {
           engineStatus.textContent =
             `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${positions.length}局面）...`;
+          await new Promise((resolve) => window.setTimeout(resolve, 350));
         }
         continue;
       }
@@ -1510,7 +1523,7 @@ async function startAnalysis() {
 
       if (session.interruptedByBackground || session.pausedForBackground) {
         session.interruptedByBackground = false;
-        disposeAllEngines();
+        await disposeAllEngines();
         clearSharedEngineCaches();
 
         if (document.visibilityState === "hidden") {
@@ -1522,6 +1535,7 @@ async function startAnalysis() {
         } else {
           engineStatus.textContent =
             `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${positions.length}局面）...`;
+          await new Promise((resolve) => window.setTimeout(resolve, 350));
         }
         continue;
       }
