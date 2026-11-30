@@ -9,8 +9,8 @@ import {
 const TIMEOUT_MS = 30_000;
 const STOP_TIMEOUT_MS = 10_000;
 
-function cleanupEngineInstance(engine, messageListener) {
-  if (!engine) return;
+function cleanupEngineInstance(engine, messageListener, { immediate = false } = {}) {
+  if (!engine) return Promise.resolve();
 
   try {
     if (messageListener && typeof engine.removeMessageListener === 'function') {
@@ -21,12 +21,17 @@ function cleanupEngineInstance(engine, messageListener) {
   }
 
   try {
+    if (!immediate && typeof engine.disposeAsync === 'function') {
+      return engine.disposeAsync().catch(() => {});
+    }
     if (typeof engine.terminate === 'function') {
       engine.terminate();
     }
   } catch {
     // Worker破棄失敗は無視する
   }
+
+  return Promise.resolve();
 }
 
 function parseInfo(line) {
@@ -423,10 +428,15 @@ export class AnalysisEngine {
       });
     }
 
-    cleanupEngineInstance(this.engine, this.messageListener);
+    this.disposePromise = cleanupEngineInstance(this.engine, this.messageListener);
     this.engine = null;
     this.messageListener = null;
     this.initializing = null;
+  }
+
+  disposeAsync(reason = 'エンジンを破棄しました。') {
+    this.dispose(reason);
+    return this.disposePromise || Promise.resolve();
   }
 }
 
