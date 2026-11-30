@@ -10,7 +10,10 @@ import {
   AnalysisScheduler,
   determineWorkerCount,
 } from "./analysis-scheduler.js";
-import { createEvaluationChart } from "./evaluation-chart.js";
+import {
+  createEvaluationChart,
+  getSenteWinRate,
+} from "./evaluation-chart.js";
 import {
   Color,
   Record,
@@ -53,6 +56,7 @@ const state = {
   analysisRunning: false,
   analysisCancelled: false,
   analysisResults: [],
+  showChartMarkers: false,
 };
 
 const enginePool = [];
@@ -901,29 +905,6 @@ function formatEvaluation(info) {
   return `評価値：${displayValue}cp（${advantage}）`;
 }
 
-const WIN_RATE_CP_SCALE = 600;
-
-function getSenteWinRate(info) {
-  if (!info?.score || !Number.isFinite(info.score.value)) {
-    return null;
-  }
-
-  const { type, value } = info.score;
-
-  if (type === "mate") {
-    if (value === 0) return null;
-    return value > 0 ? 100 : 0;
-  }
-
-  if (type !== "cp") return null;
-
-  const exponent = Math.max(
-    -50,
-    Math.min(50, -value / WIN_RATE_CP_SCALE)
-  );
-
-  return 100 / (1 + Math.exp(exponent));
-}
 
 function getMoveJudgment(result, resultsByPly) {
   if (result.ply === 0) return "—";
@@ -1136,6 +1117,10 @@ function renderAnalysisResults() {
       results: state.analysisResults,
       resultsByPly,
       getMoveJudgment,
+      showMarkers: state.showChartMarkers,
+      onToggleMarkers: (visible) => {
+        state.showChartMarkers = Boolean(visible);
+      },
       onSelectPly: (ply) => {
         if (!state.record) return;
 
