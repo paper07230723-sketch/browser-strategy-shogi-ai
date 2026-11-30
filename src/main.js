@@ -98,6 +98,8 @@ const savedAppSettings = loadAppSettings();
 
 selectedThinkTime = savedAppSettings.thinkTime;
 
+const ENGINE_SWITCH_COOLDOWN_MS = 700;
+
 let selectedEngineId = getEngineId();
 let gameStarted = false;
 let playerColor = savedAppSettings.playerColor;
@@ -106,6 +108,8 @@ let engineMessageListener = null;
 let engineInitToken = 0;
 let engineInitAbortController = null;
 let engineSwitchTimer = null;
+let engineSwitching = false;
+let activeDisposePromise = Promise.resolve();
 let engineReady = false;
 let aiThinking = false;
 let engineStage = 'loading';
@@ -122,8 +126,8 @@ let pauseRequested = false;
 let resumeRequestedAfterInit = false;
 let pauseWatchdog = null;
 
-function terminateRawEngine(targetEngine, listener = null) {
-  if (!targetEngine) return;
+function terminateRawEngine(targetEngine, listener = null, { immediate = false } = {}) {
+  if (!targetEngine) return Promise.resolve();
 
   try {
     if (listener && typeof targetEngine.removeMessageListener === 'function') {
@@ -134,15 +138,23 @@ function terminateRawEngine(targetEngine, listener = null) {
   }
 
   try {
+    if (!immediate && typeof targetEngine.disposeAsync === 'function') {
+      return Promise.resolve(targetEngine.disposeAsync()).catch(() => {
+        // Worker破棄エラーは無視する
+      });
+    }
+
     if (typeof targetEngine.terminate === 'function') {
       targetEngine.terminate();
     }
   } catch {
     // Worker破棄エラーは無視する
   }
+
+  return Promise.resolve();
 }
 
-function disposeEngine() {
+function disposeEngine({ immediate = false } = {}) {
   engineInitToken += 1;
 
   if (engineSwitchTimer !== null) {
@@ -169,7 +181,7 @@ function disposeEngine() {
   engine = null;
   engineMessageListener = null;
 
-  terminateRawEngine(currentEngine, currentListener);
+  const disposeTask = terminateRawEngine(currentEngine, currentListener, { immediate });
   clearSharedEngineCaches();
 
   engineReady = false;
@@ -177,6 +189,12 @@ function disposeEngine() {
   pauseRequested = false;
   ignoreNextBestmove = false;
   engineStage = 'disposed';
+
+  activeDisposePromise = activeDisposePromise
+    .catch(() => {})
+    .then(() => disposeTask);
+
+  return activeDisposePromise;
 }
 function savePausedGameSession() {
   const session = {
@@ -1229,10 +1247,22 @@ function createApp() {
 
 engineSelect.value = selectedEngineId;
 engineSelect.disabled =
-  (gameStarted && !gamePaused) || resumeRequestedAfterInit || pauseRequested || ignoreNextBestmove || gameOver;
+  engineSwitching ||
+  (gameStarted && !gamePaused) ||
+  resumeRequestedAfterInit ||
+  pauseRequested ||
+  ignoreNextBestmove ||
+  gameOver;
 
-engineSelect.addEventListener('change', () => {
-  if ((gameStarted && !gamePaused) || resumeRequestedAfterInit || pauseRequested || ignoreNextBestmove || gameOver) {
+engineSelect.addEventListener('change', async () => {
+  if (
+    engineSwitching ||
+    (gameStarted && !gamePaused) ||
+    resumeRequestedAfterInit ||
+    pauseRequested ||
+    ignoreNextBestmove ||
+    gameOver
+  ) {
     engineSelect.value = selectedEngineId;
     return;
   }
@@ -1257,24 +1287,42 @@ engineSelect.addEventListener('change', () => {
   selectedEngineId = nextEngineId;
 
   if (gamePaused && !savePausedGameSession()) {
-  selectedEngineId = previousEngineId;
-  engineSelect.value = previousEngineId;
+    selectedEngineId = previousEngineId;
+    engineSelect.value = previousEngineId;
 
-  try {
-    localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
-  } catch (error) {
-    console.error('エンジン設定の復元に失敗しました:', error);
+    try {
+      localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
+    } catch (error) {
+      console.error('エンジン設定の復元に失敗しました:', error);
+    }
+
+    message = '中断中の対局状態を保存できませんでした。';
+    render();
+    return;
   }
 
-  message = '中断中の対局状態を保存できませんでした。';
-  render();
-  return;
-}
-
-  disposeEngine();
+  engineSwitching = true;
+  resumeRequestedAfterInit = false;
   setEvaluationText('—');
 
+  const disposePromise = disposeEngine({ immediate: false });
+  const scheduledToken = engineInitToken;
+
+  engineStage = 'loading';
+  setEngineStatus('AIエンジン：前エンジンを終了しています...');
+  setAIStatus('メモリ解放待ち');
+  render();
+
+  await disposePromise;
+
+  if (scheduledToken !== engineInitToken) {
+    engineSwitching = false;
+    render();
+    return;
+  }
+
   if (gamePaused) {
+    engineSwitching = false;
     engineStage = 'idle';
     setEngineStatus(
       `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
@@ -1285,20 +1333,27 @@ engineSelect.addEventListener('change', () => {
     return;
   }
 
-  resumeRequestedAfterInit = false;
-  engineStage = 'loading';
   setEngineStatus(
-    `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え中...`
+    `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
   );
-  setAIStatus('エンジン切り替え中');
+  setAIStatus('メモリ解放を待機中');
   render();
 
-  const scheduledToken = engineInitToken;
   engineSwitchTimer = window.setTimeout(() => {
     engineSwitchTimer = null;
-    if (scheduledToken !== engineInitToken) return;
+    if (scheduledToken !== engineInitToken) {
+      engineSwitching = false;
+      render();
+      return;
+    }
+
+    setEngineStatus(
+      `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え中...`
+    );
+    setAIStatus('エンジン切り替え中');
+    render();
     void startEngineSafely();
-  }, 50);
+  }, ENGINE_SWITCH_COOLDOWN_MS);
 });
 
   const thinkTimeSelect = controls.querySelector('#think-time-select');
@@ -1359,6 +1414,7 @@ turnSelect.addEventListener('change', () => {
 startAiButton.type = 'button';
 startAiButton.disabled =
   gameOver ||
+  engineSwitching ||
   ignoreNextBestmove ||
   resumeRequestedAfterInit ||
   (gameStarted
@@ -1366,7 +1422,7 @@ startAiButton.disabled =
     : (!engineReady || aiThinking));
 
 startAiButton.addEventListener('click', () => {
-  if (gameOver) return;
+  if (gameOver || engineSwitching) return;
 
   if (gameStarted) {
     if (gamePaused) {
@@ -1675,6 +1731,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
 function handleEngineRuntimeFailure(error) {
   disposeEngine();
+  engineSwitching = false;
   resumeRequestedAfterInit = false;
 
   const errorMessage = error?.message || String(error);
@@ -1695,13 +1752,18 @@ function handleEngineRuntimeFailure(error) {
 }
 
 async function connectEngine() {
-  disposeEngine();
+  const waitDispose = disposeEngine({ immediate: false });
 
   const currentInitToken = ++engineInitToken;
   const abortController = new AbortController();
   engineInitAbortController = abortController;
 
   try {
+    await waitDispose;
+    if (abortController.signal.aborted || currentInitToken !== engineInitToken) {
+      return;
+    }
+
     addDiagnostic('エンジン接続処理開始');
     setEngineStatus('AIエンジン：JavaScript読み込み中...');
 
@@ -1840,6 +1902,7 @@ async function connectEngine() {
       ) {
         engineStage = 'idle';
         engineReady = true;
+        engineSwitching = false;
 
         addDiagnostic('USI応答: readyok。エンジン準備完了');
 
@@ -1906,6 +1969,7 @@ async function connectEngine() {
 }
 async function startEngineSafely({ resumePausedGame = false } = {}) {
   if (gamePaused && !resumePausedGame) {
+    engineSwitching = false;
     setEngineStatus('AIエンジン：対局中断中');
     setAIStatus('対局中断中');
     render();
@@ -1958,7 +2022,7 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
     try {
       sessionStorage.setItem(retryKey, '1');
       addDiagnostic('分離状態を回復するため、一度再読み込みします。');
-      disposeEngine();
+      disposeEngine({ immediate: true });
       window.location.reload();
       return;
     } catch (error) {
@@ -1969,6 +2033,7 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
   }
 
   // 分離できていない状態ではエンジンを起動しない
+  engineSwitching = false;
   setEngineStatus(
     'AIエンジン：分離設定を確認できません。再読み込みが必要です。'
   );
@@ -1976,14 +2041,14 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
     'SharedArrayBufferが利用できないため、エンジンの起動を停止しました。'
   );
   if (resumePausedGame) {
-  resumeRequestedAfterInit = false;
-}
+    resumeRequestedAfterInit = false;
+  }
 
   render();
 }
 
 window.addEventListener('pagehide', () => {
-  disposeEngine();
+  disposeEngine({ immediate: true });
 });
 
 void startEngineSafely();
