@@ -1,43 +1,13 @@
-const ENGINE_CONFIGS = Object.freeze({
-  suishou: {
-    label: '水匠',
-    scriptPath: 'engine/sse42/yaneuraou.js',
-    factoryName: 'YaneuraOu_sse42',
-    evalDataPath: null,
-    threads: 1,
-  },
-  mini: {
-    label: 'つようら王11mini',
-    scriptPath: 'engine/tsuyouraou-mini/yaneuraou.js',
-    factoryName: 'YaneuraOu_mini',
-    evalDataPath: 'engine/tsuyouraou-mini/evaldata',
-    threads: 4,
-  },
-  micro: {
-    label: 'つようら王11micro',
-    scriptPath: 'engine/tsuyouraou-micro/yaneuraou.js',
-    factoryName: 'YaneuraOu_micro',
-    evalDataPath: 'engine/tsuyouraou-micro/evaldata',
-    threads: 4,
-  },
-});
+import {
+  ENGINE_CONFIGS,
+  clearSharedEngineCaches,
+  createEngineTransport,
+  getEngineId,
+  isOutOfMemoryError,
+} from './engine-client.js';
 
-const ENGINE_STORAGE_KEY = 'browser-strategy-shogi-ai-engine';
 const TIMEOUT_MS = 30_000;
 const STOP_TIMEOUT_MS = 10_000;
-const EVAL_FILES = ['nn.bin', 'progress.bin', 'eval_options.txt', 'tag.json'];
-
-const sharedScriptLoads = new Map();
-const sharedEvalDataLoads = new Map();
-
-function isOutOfMemoryError(error) {
-  const text = String(error?.message || error || '');
-  return /out of memory|cannot enlarge memory|could not allocate|oom/i.test(text);
-}
-
-function clearSharedEngineCaches() {
-  sharedEvalDataLoads.clear();
-}
 
 function cleanupEngineInstance(engine, messageListener) {
   if (!engine) return;
@@ -51,108 +21,12 @@ function cleanupEngineInstance(engine, messageListener) {
   }
 
   try {
-    if (typeof engine.postMessage === 'function') {
-      engine.postMessage('quit');
-    }
-  } catch {
-    // 終了コマンド送信失敗時もterminateを試みる
-  }
-
-  try {
     if (typeof engine.terminate === 'function') {
       engine.terminate();
     }
   } catch {
     // Worker破棄失敗は無視する
   }
-}
-
-function getEngineId() {
-  try {
-    const saved = localStorage.getItem(ENGINE_STORAGE_KEY);
-    return Object.hasOwn(ENGINE_CONFIGS, saved) ? saved : 'suishou';
-  } catch {
-    return 'suishou';
-  }
-}
-
-function loadScriptShared(scriptUrl) {
-  if (sharedScriptLoads.has(scriptUrl)) {
-    return sharedScriptLoads.get(scriptUrl);
-  }
-
-  const loadPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    let settled = false;
-    const timeoutId = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      script.remove();
-      reject(new Error('エンジンJavaScriptの読み込みが30秒でタイムアウトしました。'));
-    }, TIMEOUT_MS);
-
-    script.src = scriptUrl;
-    script.async = true;
-    script.onload = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timeoutId);
-      script.remove();
-      resolve();
-    };
-    script.onerror = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timeoutId);
-      script.remove();
-      reject(new Error(`エンジンJavaScriptを読み込めませんでした: ${scriptUrl}`));
-    };
-    document.head.appendChild(script);
-  }).catch((error) => {
-    sharedScriptLoads.delete(scriptUrl);
-    throw error;
-  });
-
-  sharedScriptLoads.set(scriptUrl, loadPromise);
-  return loadPromise;
-}
-
-function loadEvalDataShared(evalDataPath) {
-  const baseHref = new URL(
-    `${import.meta.env.BASE_URL}${evalDataPath}`,
-    window.location.origin
-  ).href;
-
-  if (sharedEvalDataLoads.has(baseHref)) {
-    return sharedEvalDataLoads.get(baseHref);
-  }
-
-  const fetchPromise = (async () => {
-    const files = [];
-
-    for (const file of EVAL_FILES) {
-      const url = new URL(
-        `${import.meta.env.BASE_URL}${evalDataPath}/${file}`,
-        window.location.origin
-      ).href;
-      const response = await fetch(url, { cache: 'no-store' });
-      if (!response.ok) {
-        throw new Error(`評価ファイルの取得に失敗しました: ${file} (HTTP ${response.status})`);
-      }
-
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.length === 0) throw new Error(`評価ファイルが空です: ${file}`);
-      files.push({ file, bytes });
-    }
-
-    return files;
-  })().catch((error) => {
-    sharedEvalDataLoads.delete(baseHref);
-    throw error;
-  });
-
-  sharedEvalDataLoads.set(baseHref, fetchPromise);
-  return fetchPromise;
 }
 
 function parseInfo(line) {
@@ -200,6 +74,7 @@ export class AnalysisEngine {
     this.onInfo = onInfo;
     this.engine = null;
     this.messageListener = null;
+    this.initAbortController = null;
     this.ready = false;
     this.disposed = false;
     this.phase = 'idle';
@@ -248,36 +123,28 @@ export class AnalysisEngine {
   }
 
   async initializeInternal() {
-    if (window.crossOriginIsolated !== true || typeof SharedArrayBuffer === 'undefined') {
-      throw new Error('SharedArrayBufferを利用できません。COOP・COEP設定を確認してページを再読み込みしてください。');
-    }
-
     const config = ENGINE_CONFIGS[this.engineId];
-    const scriptUrl = new URL(
-      `${import.meta.env.BASE_URL}${config.scriptPath}`,
-      window.location.origin
-    ).href;
+    const abortController = new AbortController();
+    this.initAbortController = abortController;
 
-    this.report('loading-script', `${config.label}のJavaScriptを読み込んでいます。`);
-    if (typeof window[config.factoryName] !== 'function') {
-      await this.loadScript(scriptUrl);
+    let createdEngine = null;
+    try {
+      createdEngine = await createEngineTransport({
+        engineId: this.engineId,
+        timeoutMs: TIMEOUT_MS,
+        signal: abortController.signal,
+        onStage: (stage, message) => {
+          this.report(stage, message);
+        },
+        onFatalError: (error) => {
+          this.handleFatalWorkerError(error);
+        },
+      });
+    } finally {
+      if (this.initAbortController === abortController) {
+        this.initAbortController = null;
+      }
     }
-
-    if (this.disposed) {
-      throw new Error('エンジン初期化中に破棄されました。');
-    }
-
-    const factory = window[config.factoryName];
-    if (typeof factory !== 'function') {
-      throw new Error('エンジン初期化関数が見つかりません。');
-    }
-
-    this.report('loading-wasm', `${config.label}のWASMを初期化しています。`);
-    const createdEngine = await this.withTimeout(
-      factory({ locateFile: (file) => new URL(file, scriptUrl).href }),
-      TIMEOUT_MS,
-      'WASMの初期化が30秒以内に完了しませんでした。'
-    );
 
     if (this.disposed) {
       cleanupEngineInstance(createdEngine, null);
@@ -285,19 +152,6 @@ export class AnalysisEngine {
     }
 
     this.engine = createdEngine;
-
-    if (typeof this.engine?.postMessage !== 'function' || typeof this.engine?.addMessageListener !== 'function') {
-      throw new Error('エンジンとのUSI通信機能を利用できません。');
-    }
-
-    if (config.evalDataPath) {
-      this.report('loading-evaldata', 'エンジンの評価データを読み込んでいます。');
-      await this.loadEvalData(config.evalDataPath);
-    }
-
-    if (this.disposed) {
-      throw new Error('エンジン初期化中に破棄されました。');
-    }
 
     this.messageListener = (line) => this.handleMessage(line);
     this.engine.addMessageListener(this.messageListener);
@@ -313,34 +167,31 @@ export class AnalysisEngine {
     this.report('ready', `${config.label}の準備が完了しました。`);
   }
 
-  loadScript(scriptUrl) {
-    return loadScriptShared(scriptUrl);
-  }
+  handleFatalWorkerError(error) {
+    if (this.disposed) return;
 
-  async loadEvalData(evalDataPath) {
-    if (!this.engine?.FS?.writeFile) {
-      throw new Error('WASMのファイルシステムを利用できません。');
+    const normalizedError =
+      error instanceof Error ? error : new Error(String(error));
+
+    if (this.handshake) {
+      this.phase = 'error';
+      const handshake = this.handshake;
+      this.handshake = null;
+      handshake.reject(normalizedError);
+      return;
     }
 
-    try {
-      this.engine.FS.stat('/evaldata');
-    } catch {
-      this.engine.FS.mkdir('/evaldata');
+    if (this.search) {
+      this.failSearch(this.search, normalizedError);
+      return;
     }
 
-    const files = await loadEvalDataShared(evalDataPath);
-
-    for (const { file, bytes } of files) {
-      this.engine.FS.writeFile(`/evaldata/${file}`, bytes);
-    }
-  }
-
-  withTimeout(promise, milliseconds, message) {
-    let timeoutId;
-    const timeout = new Promise((_, reject) => {
-      timeoutId = window.setTimeout(() => reject(new Error(message)), milliseconds);
-    });
-    return Promise.race([promise, timeout]).finally(() => window.clearTimeout(timeoutId));
+    this.ready = false;
+    this.phase = 'error';
+    cleanupEngineInstance(this.engine, this.messageListener);
+    this.engine = null;
+    this.messageListener = null;
+    this.report('error', normalizedError.message);
   }
 
   startHandshake() {
@@ -541,6 +392,15 @@ export class AnalysisEngine {
     this.disposed = true;
     this.ready = false;
     this.phase = 'disposed';
+
+    if (this.initAbortController) {
+      try {
+        this.initAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this.initAbortController = null;
+    }
 
     if (this.handshake) {
       const handshake = this.handshake;
