@@ -214,6 +214,7 @@ async function createWorkerTransport({
   const listeners = new Set();
   let terminated = false;
   let initialized = false;
+  let disposePromise = null;
 
   const terminate = () => {
     if (terminated) return;
@@ -224,16 +225,58 @@ async function createWorkerTransport({
     worker.onmessageerror = null;
 
     try {
-      worker.postMessage({ type: 'dispose' });
-    } catch {
-      // ignore
-    }
-
-    try {
       worker.terminate();
     } catch {
       // ignore
     }
+  };
+
+  const disposeAsync = ({ timeoutMs: disposeTimeoutMs = 700 } = {}) => {
+    if (terminated) {
+      return disposePromise || Promise.resolve();
+    }
+    if (disposePromise) {
+      return disposePromise;
+    }
+
+    const disposeRequestId = Date.now();
+    listeners.clear();
+
+    disposePromise = new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        terminate();
+        resolve();
+      };
+
+      const timer = window.setTimeout(finish, disposeTimeoutMs);
+
+      worker.onmessage = (event) => {
+        const data = event.data;
+        if (
+          data &&
+          typeof data === 'object' &&
+          data.type === 'disposed' &&
+          (data.requestId === disposeRequestId || data.requestId == null)
+        ) {
+          finish();
+        }
+      };
+
+      worker.onerror = finish;
+      worker.onmessageerror = finish;
+
+      try {
+        worker.postMessage({ type: 'dispose', requestId: disposeRequestId });
+      } catch {
+        finish();
+      }
+    });
+
+    return disposePromise;
   };
 
   await new Promise((resolve, reject) => {
@@ -398,6 +441,7 @@ async function createWorkerTransport({
       listeners.delete(listener);
     },
     terminate,
+    disposeAsync,
   };
 }
 
@@ -543,6 +587,10 @@ async function createDirectTransport({
       }
       registeredListeners.clear();
       terminateRawEngine(createdEngine, null);
+    },
+    disposeAsync() {
+      this.terminate();
+      return Promise.resolve();
     },
   };
 }
