@@ -98,7 +98,7 @@ const savedAppSettings = loadAppSettings();
 
 selectedThinkTime = savedAppSettings.thinkTime;
 
-const ENGINE_SWITCH_COOLDOWN_MS = 700;
+const ENGINE_SWITCH_COOLDOWN_MS = 350;
 
 let selectedEngineId = getEngineId();
 let gameStarted = false;
@@ -109,6 +109,7 @@ let engineInitToken = 0;
 let engineInitAbortController = null;
 let engineSwitchTimer = null;
 let engineSwitching = false;
+let hasLoadedEngineInPage = false;
 let activeDisposePromise = Promise.resolve();
 let engineReady = false;
 let aiThinking = false;
@@ -1305,6 +1306,7 @@ engineSelect.addEventListener('change', async () => {
   resumeRequestedAfterInit = false;
   setEvaluationText('—');
 
+  const needsPageReload = hasLoadedEngineInPage || engine !== null;
   const disposePromise = disposeEngine({ immediate: false });
   const scheduledToken = engineInitToken;
 
@@ -1321,28 +1323,15 @@ engineSelect.addEventListener('change', async () => {
     return;
   }
 
-  if (gamePaused) {
-    engineSwitching = false;
-    engineStage = 'idle';
-    setEngineStatus(
-      `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
-    );
-    setAIStatus('対局中断中');
-    message = `エンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「対局再開」で続行できます。`;
-    render();
-    return;
-  }
-
-  setEngineStatus(
-    `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
-  );
-  setAIStatus('メモリ解放を待機中');
-  render();
-
-  engineSwitchTimer = window.setTimeout(() => {
-    engineSwitchTimer = null;
-    if (scheduledToken !== engineInitToken) {
+  if (!needsPageReload) {
+    if (gamePaused) {
       engineSwitching = false;
+      engineStage = 'idle';
+      setEngineStatus(
+        `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
+      );
+      setAIStatus('対局中断中');
+      message = `エンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「対局再開」で続行できます。`;
       render();
       return;
     }
@@ -1353,6 +1342,28 @@ engineSelect.addEventListener('change', async () => {
     setAIStatus('エンジン切り替え中');
     render();
     void startEngineSafely();
+    return;
+  }
+
+  setEngineStatus(
+    `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
+  );
+  setAIStatus('ページを再構成中');
+  render();
+
+  engineSwitchTimer = window.setTimeout(() => {
+    engineSwitchTimer = null;
+    if (scheduledToken !== engineInitToken) {
+      engineSwitching = false;
+      render();
+      return;
+    }
+
+    try {
+      window.location.reload();
+    } catch {
+      void startEngineSafely();
+    }
   }, ENGINE_SWITCH_COOLDOWN_MS);
 });
 
@@ -1764,6 +1775,7 @@ async function connectEngine() {
       return;
     }
 
+    hasLoadedEngineInPage = true;
     addDiagnostic('エンジン接続処理開始');
     setEngineStatus('AIエンジン：JavaScript読み込み中...');
 
