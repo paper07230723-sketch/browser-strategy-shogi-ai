@@ -1,5 +1,13 @@
 import './style.css';
 import { importKIF, pieceTypeToStringForBoard } from 'tsshogi';
+import {
+  ENGINE_CONFIGS,
+  ENGINE_STORAGE_KEY,
+  clearSharedEngineCaches,
+  createEngineTransport,
+  getEngineId,
+  isOutOfMemoryError,
+} from './engine-client.js';
 
 const app = document.querySelector('#app');
 
@@ -39,28 +47,7 @@ let selectedHandPiece = null;
 let pendingPromotion = null;
 let message = '先手の番です。動かす駒を選んでください。';
 let selectedThinkTime = '0秒';
-const ENGINE_CONFIGS = Object.freeze({
-  suishou: {
-    label: '水匠',
-    scriptPath: 'engine/sse42/yaneuraou.js',
-    factoryName: 'YaneuraOu_sse42',
-    evalDataPath: null,
-  },
-  mini: {
-    label: 'つようら王11mini',
-    scriptPath: 'engine/tsuyouraou-mini/yaneuraou.js',
-    factoryName: 'YaneuraOu_mini',
-    evalDataPath: 'engine/tsuyouraou-mini/evaldata',
-  },
-  micro: {
-    label: 'つようら王11micro',
-    scriptPath: 'engine/tsuyouraou-micro/yaneuraou.js',
-    factoryName: 'YaneuraOu_micro',
-    evalDataPath: 'engine/tsuyouraou-micro/evaldata',
-  },
-});
 
-const ENGINE_STORAGE_KEY = 'browser-strategy-shogi-ai-engine';
 const GAME_SESSION_STORAGE_KEY = 'browser-strategy-shogi-ai-session';
 const APP_SETTINGS_STORAGE_KEY =
   'browser-strategy-shogi-ai-settings';
@@ -111,19 +98,19 @@ const savedAppSettings = loadAppSettings();
 
 selectedThinkTime = savedAppSettings.thinkTime;
 
-function loadSelectedEngineId() {
-  try {
-    const saved = localStorage.getItem(ENGINE_STORAGE_KEY);
-    return Object.hasOwn(ENGINE_CONFIGS, saved) ? saved : 'suishou';
-  } catch {
-    return 'suishou';
-  }
-}
+const ENGINE_SWITCH_COOLDOWN_MS = 350;
 
-let selectedEngineId = loadSelectedEngineId();
+let selectedEngineId = getEngineId();
 let gameStarted = false;
 let playerColor = savedAppSettings.playerColor;
 let engine = null;
+let engineMessageListener = null;
+let engineInitToken = 0;
+let engineInitAbortController = null;
+let engineSwitchTimer = null;
+let engineSwitching = false;
+let hasLoadedEngineInPage = false;
+let activeDisposePromise = Promise.resolve();
 let engineReady = false;
 let aiThinking = false;
 let engineStage = 'loading';
@@ -139,6 +126,77 @@ let gamePaused = false;
 let pauseRequested = false;
 let resumeRequestedAfterInit = false;
 let pauseWatchdog = null;
+
+function terminateRawEngine(targetEngine, listener = null, { immediate = false } = {}) {
+  if (!targetEngine) return Promise.resolve();
+
+  try {
+    if (listener && typeof targetEngine.removeMessageListener === 'function') {
+      targetEngine.removeMessageListener(listener);
+    }
+  } catch {
+    // リスナー解除エラーは無視する
+  }
+
+  try {
+    if (!immediate && typeof targetEngine.disposeAsync === 'function') {
+      return Promise.resolve(targetEngine.disposeAsync()).catch(() => {
+        // Worker破棄エラーは無視する
+      });
+    }
+
+    if (typeof targetEngine.terminate === 'function') {
+      targetEngine.terminate();
+    }
+  } catch {
+    // Worker破棄エラーは無視する
+  }
+
+  return Promise.resolve();
+}
+
+function disposeEngine({ immediate = false } = {}) {
+  engineInitToken += 1;
+
+  if (engineSwitchTimer !== null) {
+    window.clearTimeout(engineSwitchTimer);
+    engineSwitchTimer = null;
+  }
+
+  if (engineInitAbortController) {
+    try {
+      engineInitAbortController.abort();
+    } catch {
+      // ignore
+    }
+    engineInitAbortController = null;
+  }
+
+  if (pauseWatchdog !== null) {
+    clearTimeout(pauseWatchdog);
+    pauseWatchdog = null;
+  }
+
+  const currentEngine = engine;
+  const currentListener = engineMessageListener;
+  engine = null;
+  engineMessageListener = null;
+
+  const disposeTask = terminateRawEngine(currentEngine, currentListener, { immediate });
+  clearSharedEngineCaches();
+
+  engineReady = false;
+  aiThinking = false;
+  pauseRequested = false;
+  ignoreNextBestmove = false;
+  engineStage = 'disposed';
+
+  activeDisposePromise = activeDisposePromise
+    .catch(() => {})
+    .then(() => disposeTask);
+
+  return activeDisposePromise;
+}
 function savePausedGameSession() {
   const session = {
     version: 1,
@@ -1190,10 +1248,22 @@ function createApp() {
 
 engineSelect.value = selectedEngineId;
 engineSelect.disabled =
-  (gameStarted && !gamePaused) || resumeRequestedAfterInit || pauseRequested || ignoreNextBestmove || gameOver;
+  engineSwitching ||
+  (gameStarted && !gamePaused) ||
+  resumeRequestedAfterInit ||
+  pauseRequested ||
+  ignoreNextBestmove ||
+  gameOver;
 
-engineSelect.addEventListener('change', () => {
-  if ((gameStarted && !gamePaused) || resumeRequestedAfterInit || pauseRequested || ignoreNextBestmove || gameOver) {
+engineSelect.addEventListener('change', async () => {
+  if (
+    engineSwitching ||
+    (gameStarted && !gamePaused) ||
+    resumeRequestedAfterInit ||
+    pauseRequested ||
+    ignoreNextBestmove ||
+    gameOver
+  ) {
     engineSelect.value = selectedEngineId;
     return;
   }
@@ -1218,21 +1288,83 @@ engineSelect.addEventListener('change', () => {
   selectedEngineId = nextEngineId;
 
   if (gamePaused && !savePausedGameSession()) {
-  selectedEngineId = previousEngineId;
-  engineSelect.value = previousEngineId;
+    selectedEngineId = previousEngineId;
+    engineSelect.value = previousEngineId;
 
-  try {
-    localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
-  } catch (error) {
-    console.error('エンジン設定の復元に失敗しました:', error);
+    try {
+      localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
+    } catch (error) {
+      console.error('エンジン設定の復元に失敗しました:', error);
+    }
+
+    message = '中断中の対局状態を保存できませんでした。';
+    render();
+    return;
   }
 
-  message = '中断中の対局状態を保存できませんでした。';
-  render();
-  return;
-}
+  engineSwitching = true;
+  resumeRequestedAfterInit = false;
+  setEvaluationText('—');
 
-  window.location.reload();
+  const needsPageReload = hasLoadedEngineInPage || engine !== null;
+  const disposePromise = disposeEngine({ immediate: false });
+  const scheduledToken = engineInitToken;
+
+  engineStage = 'loading';
+  setEngineStatus('AIエンジン：前エンジンを終了しています...');
+  setAIStatus('メモリ解放待ち');
+  render();
+
+  await disposePromise;
+
+  if (scheduledToken !== engineInitToken) {
+    engineSwitching = false;
+    render();
+    return;
+  }
+
+  if (!needsPageReload) {
+    if (gamePaused) {
+      engineSwitching = false;
+      engineStage = 'idle';
+      setEngineStatus(
+        `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
+      );
+      setAIStatus('対局中断中');
+      message = `エンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「対局再開」で続行できます。`;
+      render();
+      return;
+    }
+
+    setEngineStatus(
+      `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え中...`
+    );
+    setAIStatus('エンジン切り替え中');
+    render();
+    void startEngineSafely();
+    return;
+  }
+
+  setEngineStatus(
+    `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
+  );
+  setAIStatus('ページを再構成中');
+  render();
+
+  engineSwitchTimer = window.setTimeout(() => {
+    engineSwitchTimer = null;
+    if (scheduledToken !== engineInitToken) {
+      engineSwitching = false;
+      render();
+      return;
+    }
+
+    try {
+      window.location.reload();
+    } catch {
+      void startEngineSafely();
+    }
+  }, ENGINE_SWITCH_COOLDOWN_MS);
 });
 
   const thinkTimeSelect = controls.querySelector('#think-time-select');
@@ -1293,6 +1425,7 @@ turnSelect.addEventListener('change', () => {
 startAiButton.type = 'button';
 startAiButton.disabled =
   gameOver ||
+  engineSwitching ||
   ignoreNextBestmove ||
   resumeRequestedAfterInit ||
   (gameStarted
@@ -1300,7 +1433,7 @@ startAiButton.disabled =
     : (!engineReady || aiThinking));
 
 startAiButton.addEventListener('click', () => {
-  if (gameOver) return;
+  if (gameOver || engineSwitching) return;
 
   if (gameStarted) {
     if (gamePaused) {
@@ -1607,149 +1740,92 @@ window.addEventListener('unhandledrejection', (event) => {
   );
 });
 
+function handleEngineRuntimeFailure(error) {
+  disposeEngine();
+  engineSwitching = false;
+  resumeRequestedAfterInit = false;
+
+  const errorMessage = error?.message || String(error);
+  addDiagnostic(`エンジン接続エラー: ${errorMessage}`);
+  console.error('AIエンジン接続エラー:', error);
+
+  if (isOutOfMemoryError(error)) {
+    setEngineStatus(
+      'AIエンジン：メモリ不足（out of memory）のため停止しました。他のタブを閉じるか、軽量な「水匠」をお試しください。'
+    );
+    setAIStatus('メモリ不足により停止');
+  } else {
+    setEngineStatus(`AIエンジン：接続失敗（${errorMessage}）`);
+    setAIStatus('エンジン接続に失敗');
+  }
+
+  render();
+}
+
 async function connectEngine() {
+  const waitDispose = disposeEngine({ immediate: false });
+
+  const currentInitToken = ++engineInitToken;
+  const abortController = new AbortController();
+  engineInitAbortController = abortController;
+
   try {
+    await waitDispose;
+    if (abortController.signal.aborted || currentInitToken !== engineInitToken) {
+      return;
+    }
+
+    hasLoadedEngineInPage = true;
     addDiagnostic('エンジン接続処理開始');
     setEngineStatus('AIエンジン：JavaScript読み込み中...');
 
-  const engineConfig = ENGINE_CONFIGS[selectedEngineId];
+    const engineConfig = ENGINE_CONFIGS[selectedEngineId];
 
-const scriptUrl = new URL(
-  `${import.meta.env.BASE_URL}${engineConfig.scriptPath}`,
-  window.location.origin
-).href;
-
-addDiagnostic(`エンジンJS読み込み開始: ${scriptUrl}`);
-
-if (typeof window[engineConfig.factoryName] !== 'function') {
-  await new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = scriptUrl;
-    script.async = true;
-
-    const timeoutId = window.setTimeout(() => {
-      script.onload = null;
-      script.onerror = null;
-      script.remove();
-      reject(
-        new Error('エンジンJSの読み込みが30秒でタイムアウトしました')
-      );
-    }, 30000);
-
-    script.onload = () => {
-      window.clearTimeout(timeoutId);
-      script.remove();
-      resolve();
-    };
-
-    script.onerror = () => {
-      window.clearTimeout(timeoutId);
-      script.remove();
-      reject(
-        new Error(`エンジンJSの読み込みに失敗しました: ${scriptUrl}`)
-      );
-    };
-
-    document.head.appendChild(script);
-  });
-}
-
-const factoryType = typeof window[engineConfig.factoryName];
-
-addDiagnostic(
-  `script要素読み込み後の初期化関数の型=${factoryType}`
-);
-
-if (factoryType !== 'function') {
-  throw new Error(
-    'script要素読み込み後もエンジン初期化関数が見つかりません'
-  );
-}
-
-    setEngineStatus('AIエンジン：WASM初期化中...');
-    addDiagnostic('WASM初期化開始');
-
-    let timeoutId;
-
-    try {
-      const initPromise = window[engineConfig.factoryName]({
-  locateFile: (file) => new URL(file, scriptUrl).href,
-});
-
-      const timeoutPromise = new Promise((_, reject) => {
-        timeoutId = window.setTimeout(() => {
-          addDiagnostic('WASM初期化が30秒でタイムアウト');
-
-          reject(
-            new Error(
-              'WASMの初期化が30秒以内に完了しませんでした'
-            )
-          );
-        }, 30000);
-      });
-
-      engine = await Promise.race([
-        initPromise,
-        timeoutPromise
-      ]);
-    } finally {
-      window.clearTimeout(timeoutId);
-    }
-
-    addDiagnostic('WASM初期化成功');
-
-    if (engineConfig.evalDataPath) {
-  if (!engine.FS?.writeFile) {
-    throw new Error('WASMのファイルシステムを利用できません。');
-  }
-
-  try {
-    engine.FS.stat('/evaldata');
-  } catch {
-    engine.FS.mkdir('/evaldata');
-  }
-
-  const evalFiles = [
-    'nn.bin',
-    'progress.bin',
-    'eval_options.txt',
-    'tag.json',
-  ];
-
-  for (const file of evalFiles) {
-    const url = new URL(
-      `${import.meta.env.BASE_URL}${engineConfig.evalDataPath}/${file}`,
-      window.location.origin
-    ).href;
-
-    const response = await fetch(url, {
-      cache: 'no-store',
+    const createdEngine = await createEngineTransport({
+      engineId: selectedEngineId,
+      timeoutMs: 30000,
+      signal: abortController.signal,
+      onStage: (stage) => {
+        if (currentInitToken !== engineInitToken) return;
+        if (stage === 'loading-script') {
+          setEngineStatus('AIエンジン：JavaScript読み込み中...');
+        } else if (stage === 'loading-wasm') {
+          setEngineStatus('AIエンジン：WASM初期化中...');
+          addDiagnostic('WASM初期化開始');
+        } else if (stage === 'loading-evaldata') {
+          setEngineStatus('AIエンジン：評価データ読み込み中...');
+        }
+      },
+      onDiagnostic: (text) => {
+        if (currentInitToken !== engineInitToken || !text) return;
+        addDiagnostic(text);
+      },
+      onFatalError: (error) => {
+        if (currentInitToken !== engineInitToken) return;
+        handleEngineRuntimeFailure(error);
+      },
     });
 
-    if (!response.ok) {
-      throw new Error(
-        `評価ファイルの取得に失敗しました: ${file} (HTTP ${response.status})`
-      );
+    if (engineInitAbortController === abortController) {
+      engineInitAbortController = null;
     }
 
-    const bytes = new Uint8Array(await response.arrayBuffer());
-
-    if (bytes.length === 0) {
-      throw new Error(`評価ファイルが空です: ${file}`);
+    if (currentInitToken !== engineInitToken) {
+      terminateRawEngine(createdEngine, null);
+      return;
     }
 
-    engine.FS.writeFile(`/evaldata/${file}`, bytes);
-
+    engine = createdEngine;
     addDiagnostic(
-      `評価ファイル読み込み成功: ${file} (${bytes.length} bytes)`
+      `WASM初期化成功（実行方式=${createdEngine.isolationMode}）`
     );
-  }
-}
 
     engineStage = 'usi';
     addDiagnostic('USI応答の待機を開始');
 
-    engine.addMessageListener((line) => {
+    engineMessageListener = (line) => {
+      if (currentInitToken !== engineInitToken) return;
+
       const received = String(line).trim();
       console.log('[USI]', received);
 
@@ -1838,6 +1914,7 @@ if (factoryType !== 'function') {
       ) {
         engineStage = 'idle';
         engineReady = true;
+        engineSwitching = false;
 
         addDiagnostic('USI応答: readyok。エンジン準備完了');
 
@@ -1884,32 +1961,27 @@ if (factoryType !== 'function') {
         addDiagnostic(`AIの指し手を受信: ${usiMove}`);
         applyEngineMove(usiMove);
       }
-    });
+    };
+
+    engine.addMessageListener(engineMessageListener);
 
     engine.postMessage('usi');
     addDiagnostic('USIコマンド送信: usi');
   } catch (error) {
-    aiThinking = false;
-    engineReady = false;
-    resumeRequestedAfterInit = false;
+    if (engineInitAbortController === abortController) {
+      engineInitAbortController = null;
+    }
 
-    const errorMessage =
-      error?.message || String(error);
+    if (error?.name === 'AbortError' || currentInitToken !== engineInitToken) {
+      return;
+    }
 
-    addDiagnostic(`エンジン接続エラー: ${errorMessage}`);
-
-    console.error('AIエンジン接続エラー:', error);
-
-    setEngineStatus(
-      `AIエンジン：接続失敗（${errorMessage}）`
-    );
-
-    setAIStatus('エンジン接続に失敗');
-    render();
+    handleEngineRuntimeFailure(error);
   }
 }
 async function startEngineSafely({ resumePausedGame = false } = {}) {
   if (gamePaused && !resumePausedGame) {
+    engineSwitching = false;
     setEngineStatus('AIエンジン：対局中断中');
     setAIStatus('対局中断中');
     render();
@@ -1962,6 +2034,7 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
     try {
       sessionStorage.setItem(retryKey, '1');
       addDiagnostic('分離状態を回復するため、一度再読み込みします。');
+      disposeEngine({ immediate: true });
       window.location.reload();
       return;
     } catch (error) {
@@ -1972,6 +2045,7 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
   }
 
   // 分離できていない状態ではエンジンを起動しない
+  engineSwitching = false;
   setEngineStatus(
     'AIエンジン：分離設定を確認できません。再読み込みが必要です。'
   );
@@ -1979,10 +2053,14 @@ async function startEngineSafely({ resumePausedGame = false } = {}) {
     'SharedArrayBufferが利用できないため、エンジンの起動を停止しました。'
   );
   if (resumePausedGame) {
-  resumeRequestedAfterInit = false;
-}
+    resumeRequestedAfterInit = false;
+  }
 
   render();
 }
+
+window.addEventListener('pagehide', () => {
+  disposeEngine({ immediate: true });
+});
 
 void startEngineSafely();

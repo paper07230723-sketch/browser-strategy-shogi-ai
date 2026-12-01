@@ -573,11 +573,46 @@ button {
   border-radius: 9px;
 }
 
+.analysis-chart-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-bottom: 6px;
+}
+
 .analysis-chart-title {
-  margin: 0 0 12px;
+  margin: 0;
   color: #303b32;
   font-size: 15px;
   font-weight: 750;
+}
+
+.analysis-chart-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #4f5c51;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.analysis-chart-toggle-input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #1f6b42;
+  cursor: pointer;
+}
+
+.analysis-chart-current-readout {
+  margin-bottom: 8px;
+  color: #455247;
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .analysis-chart-legend {
@@ -585,6 +620,10 @@ button {
   flex-wrap: wrap;
   gap: 8px 16px;
   margin-bottom: 8px;
+}
+
+.analysis-chart-legend[hidden] {
+  display: none;
 }
 
 .analysis-chart-legend-item {
@@ -636,11 +675,12 @@ button {
 
 .analysis-chart-zero-line {
   stroke: #8c9a8e;
-  stroke-width: 1.5;
+  stroke-width: 1.4;
   stroke-dasharray: 4 3;
 }
 
-.analysis-chart-axis {
+.analysis-chart-axis,
+.analysis-chart-tick {
   stroke: #9aa69c;
   stroke-width: 1;
 }
@@ -648,19 +688,19 @@ button {
 .analysis-chart-axis-label {
   fill: #778179;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .analysis-chart-line {
   fill: none;
   stroke: #3979c6;
-  stroke-width: 2.5;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .analysis-chart-point {
   stroke: #fff;
-  stroke-width: 1.8;
+  stroke-width: 1.6;
   cursor: pointer;
 }
 
@@ -682,19 +722,25 @@ button {
 
 .analysis-chart-point:hover {
   stroke: #26352a;
-  stroke-width: 2.5;
+  stroke-width: 2.3;
 }
 
 .analysis-chart-point:focus {
   outline: none;
   stroke: #26352a;
-  stroke-width: 3;
+  stroke-width: 2.8;
 }
-
 
 .analysis-chart-current-position-line {
   stroke: #1f6b42;
-  stroke-width: 2.5;
+  stroke-width: 2;
   stroke-dasharray: 5 4;
+  pointer-events: none;
+}
+
+.analysis-chart-current-point {
+  fill: #1f6b42;
+  stroke: #fff;
+  stroke-width: 1.8;
   pointer-events: none;
 }

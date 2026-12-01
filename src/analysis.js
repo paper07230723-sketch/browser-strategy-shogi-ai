@@ -1,7 +1,19 @@
-
 import "./analysis.css";
-import { AnalysisEngine } from "./analysis-engine.js";
-import { createEvaluationChart } from "./evaluation-chart.js";
+import {
+  AnalysisEngine,
+  ENGINE_CONFIGS,
+  clearSharedEngineCaches,
+  getEngineId,
+  isOutOfMemoryError,
+} from "./analysis-engine.js";
+import {
+  AnalysisScheduler,
+  determineWorkerCount,
+} from "./analysis-scheduler.js";
+import {
+  createEvaluationChart,
+  getSenteWinRate,
+} from "./evaluation-chart.js";
 import {
   Color,
   Record,
@@ -12,6 +24,7 @@ import {
   getBlackPlayerName,
   getWhitePlayerName,
 } from "tsshogi";
+
 const app = document.querySelector("#app");
 
 if (!app) {
@@ -24,25 +37,7 @@ const ENGINE_STORAGE_KEY = "browser-strategy-shogi-ai-engine";
 const ANALYSIS_RELOAD_STATE_KEY =
   "browser-strategy-shogi-ai-reload-state-v1";
 
-const ENGINE_OPTIONS = Object.freeze({
-  suishou: "水匠",
-  mini: "つようら王11mini",
-  micro: "つようら王11micro",
-});
-
 const VALID_ANALYSIS_TIMES = ["1", "3", "5"];
-
-function getSelectedEngineId() {
-  try {
-    const saved = localStorage.getItem(ENGINE_STORAGE_KEY);
-
-    return Object.hasOwn(ENGINE_OPTIONS, saved)
-      ? saved
-      : "suishou";
-  } catch {
-    return "suishou";
-  }
-}
 
 const HAND_PIECES = [
   PieceType.ROOK,
@@ -61,8 +56,12 @@ const state = {
   analysisRunning: false,
   analysisCancelled: false,
   analysisResults: [],
+  showChartMarkers: false,
 };
 
+const enginePool = [];
+let activeScheduler = null;
+let activeAnalysisSession = null;
 let evaluationChart = null;
 
 const element = (tag, className, text) => {
@@ -335,13 +334,63 @@ const startAnalysisButton = document.querySelector("#start-analysis");
 const stopAnalysisButton = document.querySelector("#stop-analysis");
 const engineStatus = document.querySelector("#analysis-engine-status");
 const analysisProgress = document.querySelector("#analysis-progress");
-engineSelect.value = getSelectedEngineId();
+engineSelect.value = getEngineId();
 
-const analysisEngine = new AnalysisEngine({
-  onStatus: ({ message }) => {
-    engineStatus.textContent = message;
-  },
-});
+let pendingDisposePromise = Promise.resolve();
+
+function disposeEngineAt(workerIndex) {
+  const existing = enginePool[workerIndex];
+  enginePool[workerIndex] = null;
+
+  if (!existing) return Promise.resolve();
+
+  if (typeof existing.disposeAsync === "function") {
+    return existing.disposeAsync().catch(() => {});
+  }
+  if (typeof existing.dispose === "function") {
+    existing.dispose();
+  }
+  return Promise.resolve();
+}
+
+function disposeAllEngines() {
+  const tasks = [];
+  for (let index = 0; index < enginePool.length; index++) {
+    tasks.push(disposeEngineAt(index));
+  }
+  enginePool.length = 0;
+  pendingDisposePromise = Promise.allSettled(tasks).then(() => {});
+  return pendingDisposePromise;
+}
+
+function getOrCreateEngine(workerIndex, engineId) {
+  const existing = enginePool[workerIndex];
+
+  if (
+    existing &&
+    !existing.disposed &&
+    existing.phase !== "error" &&
+    existing.phase !== "disposed" &&
+    existing.engineId === engineId
+  ) {
+    return existing;
+  }
+
+  if (existing) {
+    disposeEngineAt(workerIndex);
+  }
+
+  const engine = new AnalysisEngine({
+    engineId,
+    // 並列動作時に各エンジンの通知が上書きし合うのを防ぐため、
+    // 解析中の表示はスケジューラ経由で1行に集約する
+    onStatus: () => {},
+  });
+
+  enginePool[workerIndex] = engine;
+  return engine;
+}
+
 function showNotice(message, type = "") {
   notice.className = "analysis-notice";
 
@@ -479,7 +528,6 @@ function renderBoard() {
   );
 }
 
-
 function updateMoveSelection() {
   if (!state.record) return;
 
@@ -516,7 +564,6 @@ function updateMoveSelection() {
   }
 }
 
-
 function renderPosition() {
   if (!state.record) return;
 
@@ -535,7 +582,7 @@ function renderPosition() {
 
   updateNavigation();
   updateMoveSelection();
-    evaluationChart?.setCurrentPly(current.ply);
+  evaluationChart?.setCurrentPly(current.ply);
 }
 
 function renderMoveList() {
@@ -709,50 +756,38 @@ lastButton.addEventListener("click", () => {
 
 // 棋譜読み込み
 loadButton.addEventListener("click", loadKifu);
+
 engineSelect.addEventListener("change", () => {
-  const previousEngineId = getSelectedEngineId();
+  if (state.analysisRunning) {
+    engineSelect.value = getEngineId();
+    return;
+  }
+
+  const previousEngineId = getEngineId();
   const nextEngineId = engineSelect.value;
 
-  if (!Object.hasOwn(ENGINE_OPTIONS, nextEngineId)) {
+  if (!Object.hasOwn(ENGINE_CONFIGS, nextEngineId)) {
     engineSelect.value = previousEngineId;
     return;
   }
 
   if (nextEngineId === previousEngineId) return;
 
-  const reloadState = {
-    version: 1,
-    inputText: input.value,
-    loadedKifuText: state.loadedKifuText,
-    wasLoaded: Boolean(state.record),
-    thinkTime: thinkTimeSelect.value,
-  };
-
   try {
-    sessionStorage.setItem(
-      ANALYSIS_RELOAD_STATE_KEY,
-      JSON.stringify(reloadState)
-    );
-
     localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
   } catch (error) {
-    try {
-      sessionStorage.removeItem(ANALYSIS_RELOAD_STATE_KEY);
-    } catch {
-      // 保存領域を利用できない場合は無視する。
-    }
-
     engineSelect.value = previousEngineId;
-
     engineStatus.textContent =
       `エンジン設定を保存できませんでした：${error?.message || String(error)}`;
-
     return;
   }
 
-  window.location.reload();
-});
+  disposeAllEngines();
+  clearSharedEngineCaches();
 
+  engineStatus.textContent =
+    `使用するエンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。`;
+});
 
 // 入力のクリア
 clearButton.addEventListener("click", () => {
@@ -805,9 +840,13 @@ clearButton.addEventListener("click", () => {
 
   updateNavigation();
 
+  if (!state.analysisRunning) {
+    disposeAllEngines();
+    clearSharedEngineCaches();
+  }
+
   showNotice("入力と読み込んだ棋譜をクリアしました。");
 });
-
 
 updateNavigation();
 
@@ -825,7 +864,6 @@ function normalizeInfoToSentePerspective(info, sentePerspectiveSign) {
   };
 }
 
-
 function formatEvaluation(info) {
   if (!info?.score || !Number.isFinite(info.score.value)) {
     return "評価値：取得できませんでした";
@@ -834,15 +872,15 @@ function formatEvaluation(info) {
   const { type, value } = info.score;
 
   if (type === "mate") {
-  if (value === 0) {
-    return "詰み判定（手数0）";
+    if (value === 0) {
+      return "詰み判定（手数0）";
+    }
+
+    const winner = value > 0 ? "先手" : "後手";
+    const mateMoves = Math.abs(value);
+
+    return `${winner}勝ち（${mateMoves}手詰み）`;
   }
-
-  const winner = value > 0 ? "先手" : "後手";
-  const mateMoves = Math.abs(value);
-
-  return `${winner}勝ち（${mateMoves}手詰み）`;
-}
 
   const displayValue = value > 0 ? `+${value}` : String(value);
 
@@ -867,29 +905,6 @@ function formatEvaluation(info) {
   return `評価値：${displayValue}cp（${advantage}）`;
 }
 
-const WIN_RATE_CP_SCALE = 600;
-
-function getSenteWinRate(info) {
-  if (!info?.score || !Number.isFinite(info.score.value)) {
-    return null;
-  }
-
-  const { type, value } = info.score;
-
-  if (type === "mate") {
-    if (value === 0) return null;
-    return value > 0 ? 100 : 0;
-  }
-
-  if (type !== "cp") return null;
-
-  const exponent = Math.max(
-    -50,
-    Math.min(50, -value / WIN_RATE_CP_SCALE)
-  );
-
-  return 100 / (1 + Math.exp(exponent));
-}
 
 function getMoveJudgment(result, resultsByPly) {
   if (result.ply === 0) return "—";
@@ -928,8 +943,6 @@ function getMoveJudgment(result, resultsByPly) {
   return "—";
 }
 
-
-
 const SPECIAL_BEST_MOVE_LABELS = Object.freeze({
   resign: "投了",
   win: "入玉宣言",
@@ -940,7 +953,7 @@ const SPECIAL_BEST_MOVE_LABELS = Object.freeze({
   "0000": "候補手なし",
 });
 
-function formatBestMove(sfen, bestmove, sentePerspectiveSign) {
+function formatBestMove(sfen, bestmove) {
   if (!bestmove) {
     return "取得できませんでした";
   }
@@ -960,14 +973,13 @@ function formatBestMove(sfen, bestmove, sentePerspectiveSign) {
   return record.current.displayText || bestmove;
 }
 
-function formatPlayedMove(move, sentePerspectiveSign) {
+function formatPlayedMove(move) {
   if (!move || move === "開始局面") {
     return "—";
   }
 
   return move;
 }
-
 
 function collectAnalysisPositions() {
   const record = state.record;
@@ -995,8 +1007,6 @@ function collectAnalysisPositions() {
 
   return positions;
 }
-
-
 
 function renderAnalysisResults() {
   evaluationChart = null;
@@ -1040,7 +1050,7 @@ function renderAnalysisResults() {
     const move = element(
       "span",
       "analysis-result-move",
-      formatPlayedMove(result.move, result.sentePerspectiveSign)
+      formatPlayedMove(result.move)
     );
 
     const judgment = element(
@@ -1055,8 +1065,7 @@ function renderAnalysisResults() {
       previousResult
         ? formatBestMove(
             previousResult.sfen,
-            previousResult.bestmove,
-            previousResult.sentePerspectiveSign
+            previousResult.bestmove
           )
         : "—"
     );
@@ -1103,11 +1112,15 @@ function renderAnalysisResults() {
         "解析結果はまだありません。"
       )
     );
-    } else {
-        const chart = createEvaluationChart({
+  } else {
+    const chart = createEvaluationChart({
       results: state.analysisResults,
       resultsByPly,
       getMoveJudgment,
+      showMarkers: state.showChartMarkers,
+      onToggleMarkers: (visible) => {
+        state.showChartMarkers = Boolean(visible);
+      },
       onSelectPly: (ply) => {
         if (!state.record) return;
 
@@ -1126,6 +1139,131 @@ function renderAnalysisResults() {
   updateMoveSelection();
 }
 
+/**
+ * 1局面分の解析本体（探索 → 評価値なしなら再解析 → 先手視点へ正規化）。
+ * 1台実行・2台並列実行の両方で共通使用します。
+ */
+async function analyzeSinglePosition(
+  engine,
+  position,
+  thinkSeconds,
+  { isCancelled }
+) {
+  const positionCommand = `position sfen ${position.sfen}`;
+
+  let result = await engine.analyze(
+    positionCommand,
+    thinkSeconds
+  );
+
+  if (result.cancelled || isCancelled()) {
+    return { cancelled: true };
+  }
+
+  // 評価値がなく、通常の推奨手が取得できている場合だけ再解析する
+  const hasNormalBestMove =
+    typeof result.bestmove === "string" &&
+    !["0000", "draw", "rep_draw", "timeout", "break"].includes(
+      result.bestmove
+    );
+
+  if (!result.info?.score && hasNormalBestMove) {
+    const retryResult = await engine.analyze(
+      positionCommand,
+      thinkSeconds
+    );
+
+    if (retryResult.cancelled || isCancelled()) {
+      return { cancelled: true };
+    }
+
+    // 再解析で取得できた情報を優先する。
+    // 取得できなかった情報は最初の結果を維持する。
+    result = {
+      ...result,
+      bestmove: retryResult.bestmove ?? result.bestmove,
+      info: retryResult.info?.score
+        ? retryResult.info
+        : result.info,
+    };
+  }
+
+  return {
+    cancelled: false,
+    result: {
+      ply: position.ply,
+      move: position.move,
+      sentePerspectiveSign: position.sentePerspectiveSign,
+      sfen: position.sfen,
+      bestmove: result.bestmove,
+      info: normalizeInfoToSentePerspective(
+        result.info,
+        position.sentePerspectiveSign
+      ),
+    },
+  };
+}
+
+function formatActiveStatus(
+  decision,
+  { completedCount, totalCount, readyCount, failedCount }
+) {
+  const progressSuffix = `（完了 ${completedCount} / ${totalCount}局面）`;
+
+  if (decision.workerCount === 2) {
+    if (failedCount > 0) {
+      return `2台目が停止したため1台で解析を継続中${progressSuffix}`;
+    }
+
+    if (readyCount === 0) {
+      return `2台で並列解析を準備中（論理コア数：${decision.hardwareConcurrency} / 必要数：${decision.requiredCores}）`;
+    }
+
+    if (readyCount === 1) {
+      return `2台で並列解析中（1台稼働・2台目準備中）${progressSuffix}`;
+    }
+
+    return `2台で並列解析中${progressSuffix}`;
+  }
+
+  if (decision.reason === "low-cores") {
+    return `論理コア数が少ないため1台で解析中（論理コア数：${decision.hardwareConcurrency} / 並列必要数：${decision.requiredCores}）${progressSuffix}`;
+  }
+
+  if (decision.reason === "unavailable") {
+    return `論理コア数を取得できないため1台で解析中${progressSuffix}`;
+  }
+
+  if (decision.reason === "single-position") {
+    return `対象局面が1局面のため1台で解析中${progressSuffix}`;
+  }
+
+  return `1台で解析中${progressSuffix}`;
+}
+
+function formatCompletedStatus(decision, summary) {
+  if (summary.cancelled) {
+    return `解析を停止しました（完了 ${summary.completedCount} / ${summary.totalCount}局面）。`;
+  }
+
+  if (decision.workerCount === 2) {
+    if (summary.failedWorkers > 0) {
+      return `解析完了（1台で継続完走）：${summary.completedCount}局面`;
+    }
+
+    return `解析完了（2台並列）：${summary.completedCount}局面`;
+  }
+
+  if (decision.reason === "low-cores") {
+    return `解析完了（論理コア数が少ないため1台で解析）：${summary.completedCount}局面`;
+  }
+
+  if (decision.reason === "unavailable") {
+    return `解析完了（論理コア数取得不可のため1台で解析）：${summary.completedCount}局面`;
+  }
+
+  return `解析完了：${summary.completedCount}局面`;
+}
 
 async function startAnalysis() {
   if (!state.record || state.analysisRunning) return;
@@ -1141,104 +1279,303 @@ async function startAnalysis() {
   thinkTimeSelect.disabled = true;
   engineSelect.disabled = true;
 
-  analysisProgress.textContent = "解析準備中です。";
+  let rafId = null;
+  let latestProgressText = "";
+  let dirtyRender = false;
 
-  try {
-    const positions = collectAnalysisPositions();
-    const thinkSeconds = Number(thinkTimeSelect.value);
+  const flushRender = () => {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
 
-    engineStatus.textContent = "AIエンジンを初期化しています。";
-    await analysisEngine.initialize();
+    if (!dirtyRender) return;
+    dirtyRender = false;
 
-    for (let index = 0; index < positions.length; index++) {
-      if (state.analysisCancelled) break;
+    renderAnalysisResults();
 
-      const position = positions[index];
-
-      engineStatus.textContent =
-        `${position.ply}手目を解析しています。`;
-
-      analysisProgress.textContent =
-        `進捗：${index + 1} / ${positions.length} 局面`;
-
-
-      const positionCommand = `position sfen ${position.sfen}`;
-
-      let result = await analysisEngine.analyze(
-        positionCommand,
-        thinkSeconds
-      );
-
-      if (result.cancelled || state.analysisCancelled) break;
-
-      // 評価値がなく、通常の推奨手が取得できている場合だけ再解析する
-      const hasNormalBestMove =
-        typeof result.bestmove === "string" &&
-        !["0000", "draw", "rep_draw", "timeout", "break"].includes(
-         result.bestmove
-        );
-
-      if (!result.info?.score && hasNormalBestMove) {
-        engineStatus.textContent =
-          `${position.ply}手目の評価値を再取得しています（1回目）。`;
-
-        analysisProgress.textContent =
-          `進捗：${index + 1} / ${positions.length} 局面`;
-
-        const retryResult = await analysisEngine.analyze(
-          positionCommand,
-          thinkSeconds
-        );
-
-        if (retryResult.cancelled || state.analysisCancelled) break;
-
-        // 再解析で取得できた情報を優先する。
-        // 取得できなかった情報は最初の結果を維持する。
-        result = {
-          ...result,
-          bestmove: retryResult.bestmove ?? result.bestmove,
-          info: retryResult.info?.score
-            ? retryResult.info
-            : result.info,
-        };
-      }
-
-
-      state.analysisResults.push({
-        ply: position.ply,
-        move: position.move,
-        sentePerspectiveSign: position.sentePerspectiveSign,
-        sfen: position.sfen,
-        bestmove: result.bestmove,
-        info: normalizeInfoToSentePerspective(
-          result.info,
-          position.sentePerspectiveSign
-        ),
-      });
-
-      renderAnalysisResults();
-
+    if (latestProgressText) {
       analysisProgress.insertBefore(
-        element(
-          "div",
-          "",
-          `進捗：${index + 1} / ${positions.length} 局面`
-        ),
+        element("div", "", latestProgressText),
         analysisProgress.firstChild
       );
     }
+  };
 
-    if (state.analysisCancelled) {
-      engineStatus.textContent = "解析を停止しました。";
+  const scheduleRender = () => {
+    dirtyRender = true;
+
+    if (rafId !== null) return;
+
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      flushRender();
+    });
+  };
+
+  const positions = collectAnalysisPositions();
+  const thinkSeconds = Number(thinkTimeSelect.value);
+  const engineId = getEngineId();
+  const engineConfig = ENGINE_CONFIGS[engineId];
+
+  const decision = determineWorkerCount({
+    threads: engineConfig.threads,
+    positionCount: positions.length,
+  });
+
+  const session = {
+    positions,
+    thinkSeconds,
+    engineId,
+    decision,
+    resultsByPly: new Map(),
+    pausedForBackground: false,
+    interruptedByBackground: false,
+    userCancelled: false,
+    visibilityWaiters: new Set(),
+    wakeVisibilityWaiters() {
+      for (const resolve of this.visibilityWaiters) {
+        resolve();
+      }
+      this.visibilityWaiters.clear();
+    },
+    waitUntilVisibleOrCancelled() {
+      if (this.userCancelled || document.visibilityState !== "hidden") {
+        return Promise.resolve();
+      }
+
+      return new Promise((resolve) => {
+        this.visibilityWaiters.add(resolve);
+      });
+    },
+  };
+
+  activeAnalysisSession = session;
+
+  const mergeResults = (results) => {
+    if (!Array.isArray(results)) return;
+    for (const item of results) {
+      if (item && Number.isInteger(item.ply)) {
+        session.resultsByPly.set(item.ply, item);
+      }
+    }
+  };
+
+  const getSortedSessionResults = () =>
+    Array.from(session.resultsByPly.values()).sort((a, b) => a.ply - b.ply);
+
+  try {
+    let totalFailedWorkers = 0;
+    let finalSummary = null;
+
+    analysisProgress.textContent = `進捗：0 / ${positions.length} 局面`;
+    await pendingDisposePromise;
+
+    while (!session.userCancelled) {
+      const remainingPositions = positions.filter(
+        (pos) => !session.resultsByPly.has(pos.ply)
+      );
+
+      if (remainingPositions.length === 0) {
+        finalSummary = {
+          completedCount: session.resultsByPly.size,
+          totalCount: positions.length,
+          failedWorkers: totalFailedWorkers,
+          cancelled: false,
+        };
+        break;
+      }
+
+      if (document.visibilityState === "hidden") {
+        session.pausedForBackground = true;
+        engineStatus.textContent =
+          `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${positions.length}局面 · 画面に戻ると再開します）。`;
+        await session.waitUntilVisibleOrCancelled();
+        session.pausedForBackground = false;
+        if (session.userCancelled) break;
+      }
+
+      const runDecision = determineWorkerCount({
+        threads: engineConfig.threads,
+        positionCount: remainingPositions.length,
+      });
+
+      let completedCount = session.resultsByPly.size;
+      const readyWorkers = new Set();
+      const failedWorkers = new Set();
+
+      const refreshStatusLine = () => {
+        if (session.userCancelled || session.pausedForBackground) return;
+
+        engineStatus.textContent = formatActiveStatus(runDecision, {
+          completedCount,
+          totalCount: positions.length,
+          readyCount: readyWorkers.size,
+          failedCount: failedWorkers.size,
+        });
+      };
+
+      session.interruptedByBackground = false;
+      refreshStatusLine();
+
+      const scheduler = new AnalysisScheduler({
+        positions: remainingPositions,
+        workerCount: runDecision.workerCount,
+        createWorker: (workerIndex) =>
+          getOrCreateEngine(workerIndex, engineId),
+        analyzePosition: (engine, position, context) =>
+          analyzeSinglePosition(engine, position, thinkSeconds, context),
+        disposeWorker: (engine, workerIndex) => {
+          if (enginePool[workerIndex] === engine) {
+            disposeEngineAt(workerIndex);
+          } else if (engine && typeof engine.dispose === "function") {
+            engine.dispose();
+          }
+        },
+        onWorkerEvent: (event) => {
+          if (event.type === "worker-ready") {
+            readyWorkers.add(event.workerIndex);
+          } else if (event.type === "worker-failed") {
+            readyWorkers.delete(event.workerIndex);
+            failedWorkers.add(event.workerIndex);
+          }
+
+          refreshStatusLine();
+        },
+        onProgress: ({ results }) => {
+          mergeResults(results);
+          completedCount = session.resultsByPly.size;
+          state.analysisResults = getSortedSessionResults();
+          latestProgressText =
+            `進捗：${completedCount} / ${positions.length} 局面`;
+
+          refreshStatusLine();
+          scheduleRender();
+        },
+      });
+
+      activeScheduler = scheduler;
+
+      let summary = null;
+      try {
+        summary = await scheduler.run();
+      } catch (runError) {
+        activeScheduler = null;
+
+        const interruptedByBg =
+          !session.userCancelled &&
+          !isOutOfMemoryError(runError) &&
+          (session.interruptedByBackground ||
+            session.pausedForBackground ||
+            document.visibilityState === "hidden");
+
+        if (!interruptedByBg) {
+          throw runError;
+        }
+
+        session.interruptedByBackground = false;
+        await disposeAllEngines();
+        clearSharedEngineCaches();
+
+        if (document.visibilityState === "hidden") {
+          session.pausedForBackground = true;
+          engineStatus.textContent =
+            `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${positions.length}局面 · 画面に戻ると再開します）。`;
+          await session.waitUntilVisibleOrCancelled();
+          session.pausedForBackground = false;
+        } else {
+          engineStatus.textContent =
+            `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${positions.length}局面）...`;
+          await new Promise((resolve) => window.setTimeout(resolve, 350));
+        }
+        continue;
+      }
+
+      activeScheduler = null;
+      mergeResults(summary.results);
+      state.analysisResults = getSortedSessionResults();
+      totalFailedWorkers += summary.failedWorkers || 0;
+
+      if (session.userCancelled) {
+        finalSummary = {
+          completedCount: session.resultsByPly.size,
+          totalCount: positions.length,
+          failedWorkers: totalFailedWorkers,
+          cancelled: true,
+        };
+        break;
+      }
+
+      if (session.interruptedByBackground || session.pausedForBackground) {
+        session.interruptedByBackground = false;
+        await disposeAllEngines();
+        clearSharedEngineCaches();
+
+        if (document.visibilityState === "hidden") {
+          session.pausedForBackground = true;
+          engineStatus.textContent =
+            `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${positions.length}局面 · 画面に戻ると再開します）。`;
+          await session.waitUntilVisibleOrCancelled();
+          session.pausedForBackground = false;
+        } else {
+          engineStatus.textContent =
+            `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${positions.length}局面）...`;
+          await new Promise((resolve) => window.setTimeout(resolve, 350));
+        }
+        continue;
+      }
+
+      finalSummary = {
+        completedCount: session.resultsByPly.size,
+        totalCount: positions.length,
+        failedWorkers: totalFailedWorkers,
+        cancelled: summary.cancelled,
+      };
+      break;
+    }
+
+    if (!finalSummary) {
+      finalSummary = {
+        completedCount: session.resultsByPly.size,
+        totalCount: positions.length,
+        failedWorkers: totalFailedWorkers,
+        cancelled: session.userCancelled,
+      };
+    }
+
+    state.analysisResults = getSortedSessionResults();
+    latestProgressText =
+      `進捗：${finalSummary.completedCount} / ${finalSummary.totalCount} 局面`;
+
+    if (state.analysisResults.length > 0) {
+      dirtyRender = true;
+    }
+
+    flushRender();
+    engineStatus.textContent = formatCompletedStatus(decision, finalSummary);
+  } catch (error) {
+    flushRender();
+    console.error("棋譜解析エラー:", error);
+
+    if (isOutOfMemoryError(error)) {
+      disposeAllEngines();
+      clearSharedEngineCaches();
+      engineStatus.textContent =
+        "解析エラー：メモリ不足（out of memory）が発生しました。他のタブを閉じるか、軽量な「水匠」へ切り替えてお試しください。";
     } else {
       engineStatus.textContent =
-        `解析完了：${state.analysisResults.length}局面`;
+        `解析エラー：${error?.message || String(error)}`;
     }
-  } catch (error) {
-    console.error("棋譜解析エラー:", error);
-    engineStatus.textContent =
-      `解析エラー：${error?.message || String(error)}`;
   } finally {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+
+    if (activeAnalysisSession === session) {
+      activeAnalysisSession = null;
+    }
+    activeScheduler = null;
     state.analysisRunning = false;
     startAnalysisButton.disabled = !state.record;
     stopAnalysisButton.disabled = true;
@@ -1255,14 +1592,87 @@ stopAnalysisButton.addEventListener("click", async () => {
   if (!state.analysisRunning) return;
 
   state.analysisCancelled = true;
+  if (activeAnalysisSession) {
+    activeAnalysisSession.userCancelled = true;
+    activeAnalysisSession.pausedForBackground = false;
+    activeAnalysisSession.wakeVisibilityWaiters();
+  }
   stopAnalysisButton.disabled = true;
   engineStatus.textContent = "解析を停止しています。";
 
   try {
-    await analysisEngine.stop();
+    if (activeScheduler) {
+      await activeScheduler.stop();
+    }
   } catch (error) {
     console.error("解析停止エラー:", error);
+  } finally {
+    for (let index = 0; index < enginePool.length; index++) {
+      const pooled = enginePool[index];
+      if (pooled && (pooled.phase === "error" || pooled.disposed)) {
+        disposeEngineAt(index);
+      }
+    }
   }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    const session = activeAnalysisSession;
+    if (state.analysisRunning && session && !session.userCancelled) {
+      session.interruptedByBackground = true;
+      session.pausedForBackground = true;
+      engineStatus.textContent =
+        `バックグラウンド移行のため解析を一時停止しています（完了 ${session.resultsByPly.size} / ${session.positions.length}局面 · 画面に戻ると再開します）。`;
+
+      if (activeScheduler) {
+        try {
+          void activeScheduler.stop();
+        } catch {
+          // バックグラウンド移行時の停止エラーは無視する
+        }
+      }
+
+      disposeAllEngines();
+      clearSharedEngineCaches();
+      return;
+    }
+
+    if (!state.analysisRunning && enginePool.length > 0) {
+      disposeAllEngines();
+      clearSharedEngineCaches();
+    }
+    return;
+  }
+
+  if (document.visibilityState === "visible") {
+    const session = activeAnalysisSession;
+    if (session) {
+      session.pausedForBackground = false;
+      if (!session.userCancelled && session.interruptedByBackground) {
+        engineStatus.textContent =
+          `画面に復帰したため解析を再開しています（完了 ${session.resultsByPly.size} / ${session.positions.length}局面）...`;
+      }
+      session.wakeVisibilityWaiters();
+    }
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  if (activeAnalysisSession) {
+    activeAnalysisSession.userCancelled = true;
+    activeAnalysisSession.pausedForBackground = false;
+    activeAnalysisSession.wakeVisibilityWaiters();
+  }
+  if (activeScheduler) {
+    try {
+      void activeScheduler.stop();
+    } catch {
+      // ページ離脱時の停止エラーは無視する
+    }
+  }
+  disposeAllEngines();
+  clearSharedEngineCaches();
 });
 
 function restoreAnalysisPageState() {
