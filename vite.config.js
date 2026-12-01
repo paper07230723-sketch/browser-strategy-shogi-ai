@@ -3,9 +3,12 @@ import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
 
 export default defineConfig({
-  base: '/browser-strategy-shogi-ai/',
+  base: process.env.GITHUB_ACTIONS ? '/browser-strategy-shogi-ai/' : '/',
 
   server: {
+    host: '0.0.0.0',
+    port: 3000,
+    allowedHosts: true,
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp'
