@@ -8,6 +8,17 @@ import {
   getEngineId,
   isOutOfMemoryError,
 } from './engine-client.js';
+import {
+  DEFAULT_STRATEGY_ID,
+  MIGISHIKEN_CONFIG,
+  STRATEGY_OPTIONS,
+  normalizeStrategyId,
+} from './strategy/config.js';
+import {
+  hasAnyGuideMoveInCandidates,
+  planStrategySearch,
+  selectStrategicMove,
+} from './strategy/selector.js';
 
 const app = document.querySelector('#app');
 
@@ -69,11 +80,13 @@ function loadAppSettings() {
         VALID_THINK_TIMES.includes(saved?.thinkTime)
           ? saved.thinkTime
           : '0秒',
+      strategy: normalizeStrategyId(saved?.strategy),
     };
   } catch {
     return {
       playerColor: 'black',
       thinkTime: '0秒',
+      strategy: DEFAULT_STRATEGY_ID,
     };
   }
 }
@@ -85,6 +98,7 @@ function saveAppSettings() {
       JSON.stringify({
         playerColor,
         thinkTime: selectedThinkTime,
+        strategy: selectedStrategyId,
       })
     );
     return true;
@@ -101,6 +115,7 @@ selectedThinkTime = savedAppSettings.thinkTime;
 const ENGINE_SWITCH_COOLDOWN_MS = 350;
 
 let selectedEngineId = getEngineId();
+let selectedStrategyId = savedAppSettings.strategy;
 let gameStarted = false;
 let playerColor = savedAppSettings.playerColor;
 let engine = null;
@@ -119,6 +134,8 @@ let aiStatusText = 'AIの初期化中';
 let evaluationText = '—';
 let evaluationPerspectiveSign = 1;
 let evaluationDepth = -1;
+let appliedMultiPv = 1;
+let activeAiSearch = null;
 let moveHistory = [];
 let ignoreNextBestmove = false;
 let gameOver = false;
@@ -189,6 +206,8 @@ function disposeEngine({ immediate = false } = {}) {
   aiThinking = false;
   pauseRequested = false;
   ignoreNextBestmove = false;
+  appliedMultiPv = 1;
+  activeAiSearch = null;
   engineStage = 'disposed';
 
   activeDisposePromise = activeDisposePromise
@@ -204,6 +223,7 @@ function savePausedGameSession() {
     playerColor,
     thinkTime: selectedThinkTime,
     engineId: selectedEngineId,
+    strategy: selectedStrategyId,
     gameStarted: true,
     gamePaused: true,
   };
@@ -236,6 +256,10 @@ function loadPausedGameSession() {
           /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/.test(usi)
       );
 
+    const validStrategy =
+      session?.strategy === undefined ||
+      Object.hasOwn(STRATEGY_OPTIONS, session.strategy);
+
     if (
       session?.version !== 1 ||
       session.gameStarted !== true ||
@@ -243,7 +267,8 @@ function loadPausedGameSession() {
       !validMoves ||
       !['black', 'white'].includes(session.playerColor) ||
       !VALID_THINK_TIMES.includes(session.thinkTime) ||
-      !Object.hasOwn(ENGINE_CONFIGS, session.engineId)
+      !Object.hasOwn(ENGINE_CONFIGS, session.engineId) ||
+      !validStrategy
     ) {
       return null;
     }
@@ -283,6 +308,7 @@ function restorePausedGameSession() {
     playerColor = session.playerColor;
     selectedThinkTime = session.thinkTime;
     selectedEngineId = session.engineId;
+    selectedStrategyId = normalizeStrategyId(session.strategy);
 
     gameStarted = true;
     gamePaused = true;
@@ -488,6 +514,7 @@ function resignGame() {
   }
 
   aiThinking = false;
+  activeAiSearch = null;
   engineStage = 'idle';
   gamePaused = false;
   pauseRequested = false;
@@ -639,16 +666,29 @@ function setEngineStatus(text) {
   if (element) element.textContent = text;
 }
 
+function formatStrategyStatusLabel() {
+  const label = STRATEGY_OPTIONS[selectedStrategyId]?.label ?? '指定なし';
+  if (selectedStrategyId !== 'none' && selectedThinkTime === '0秒') {
+    return `${label}（0秒のため通常探索）`;
+  }
+  return label;
+}
+
+function renderMoveInformationHtml() {
+  return `
+    <p>手数：${Math.max(0, record.length - 1)}</p>
+    <p>戦型：${formatStrategyStatusLabel()}</p>
+    <p>評価値（先手視点・歩=100点）：<span id="evaluation-value">${evaluationText}</span></p>
+    <p>AI状態：${aiStatusText}</p>
+  `;
+}
+
 function setAIStatus(text) {
   aiStatusText = text;
   const element = document.querySelector('#move-information');
 
   if (element) {
-    element.innerHTML = `
-      <p>手数：${Math.max(0, record.length - 1)}</p>
-      <p>評価値（先手視点・歩=100点）：<span id="evaluation-value">${evaluationText}</span></p>
-      <p>AI状態：${aiStatusText}</p>
-    `;
+    element.innerHTML = renderMoveInformationHtml();
   }
 }
 
@@ -792,6 +832,7 @@ function completePause() {
 
   pauseRequested = false;
   aiThinking = false;
+  activeAiSearch = null;
   engineStage = 'idle';
   gamePaused = true;
 
@@ -1220,9 +1261,9 @@ function createApp() {
       </select>
     </label>
     <label>戦型
-      <select>
-        <option>指定なし</option>
-        <option>右四間飛車</option>
+      <select id="strategy-select">
+        <option value="none">指定なし</option>
+        <option value="migishiken">右四間飛車</option>
       </select>
     </label>
     <label>エンジン
@@ -1398,6 +1439,24 @@ thinkTimeSelect.addEventListener('change', () => {
     }
   }
 });
+const strategySelect = controls.querySelector('#strategy-select');
+
+strategySelect.value = selectedStrategyId;
+strategySelect.disabled = gameStarted || aiThinking || gameOver;
+
+strategySelect.addEventListener('change', () => {
+  if (gameStarted || aiThinking || gameOver) {
+    strategySelect.value = selectedStrategyId;
+    return;
+  }
+
+  selectedStrategyId = normalizeStrategyId(strategySelect.value);
+  saveAppSettings();
+
+  message = `戦型「${STRATEGY_OPTIONS[selectedStrategyId].label}」を選択しました。`;
+  render();
+});
+
 const turnSelect = controls.querySelector('#turn-select');
 
 turnSelect.value = playerColor;
@@ -1525,11 +1584,7 @@ waitButton.addEventListener('click', takeBack);
 container.appendChild(waitButton);
   const information = makeElement('section', 'information');
   information.id = 'move-information';
-  information.innerHTML = `
-    <p>手数：${Math.max(0, record.length - 1)}</p>
-    <p>評価値（先手視点・歩=100点）：<span id="evaluation-value">${evaluationText}</span></p>
-    <p>AI状態：${aiStatusText}</p>
-  `;
+  information.innerHTML = renderMoveInformationHtml();
   container.appendChild(information);
 
   if (pendingPromotion) {
@@ -1653,6 +1708,109 @@ function applyEngineMove(usiMove) {
   return applied;
 }
 
+function parseUsiInfoLine(received) {
+  if (/\b(?:lowerbound|upperbound)\b/.test(received)) {
+    return null;
+  }
+
+  const depthMatch = received.match(/\bdepth\s+(\d+)\b/);
+  const multiPvMatch = received.match(/\bmultipv\s+(\d+)\b/);
+  const scoreMatch = received.match(/\bscore\s+(cp|mate)\s+(-?\d+)\b/);
+  const pvMatch = received.match(/\bpv\s+(.+)$/);
+
+  if (!depthMatch || !scoreMatch) {
+    return null;
+  }
+
+  const depth = Number(depthMatch[1]);
+  const multipv = multiPvMatch ? Number(multiPvMatch[1]) : 1;
+  const scoreValue = Number(scoreMatch[2]);
+
+  if (
+    !Number.isSafeInteger(depth) ||
+    depth < 0 ||
+    !Number.isSafeInteger(multipv) ||
+    multipv < 1 ||
+    !Number.isSafeInteger(scoreValue)
+  ) {
+    return null;
+  }
+
+  const pv = pvMatch ? pvMatch[1].trim().split(/\s+/).filter(Boolean) : [];
+  return {
+    depth,
+    multipv,
+    scoreType: scoreMatch[1],
+    scoreValue,
+    rawScoreText: scoreMatch[2],
+    pv,
+    move: pv[0] || null,
+  };
+}
+
+function formatEvaluationFromInfo(info, perspectiveSign) {
+  if (!info) return '—';
+
+  if (info.scoreType === 'cp') {
+    const score = info.scoreValue * perspectiveSign;
+    return (score > 0 ? '+' : '') + String(score);
+  }
+
+  const rawMateText = String(info.rawScoreText ?? info.scoreValue);
+  const rawMate = Number(rawMateText);
+  const engineWins = !rawMateText.startsWith('-');
+  const senteWins = engineWins
+    ? perspectiveSign === 1
+    : perspectiveSign === -1;
+  const mateDescription = rawMateText === '-0'
+    ? 'エンジン側は既に詰み'
+    : `エンジン視点のUSI mate値 ${rawMate > 0 ? '+' : ''}${rawMate}`;
+
+  return (
+    (senteWins ? '先手勝ち' : '後手勝ち') +
+    `（${mateDescription}）`
+  );
+}
+
+function sendMultiPvOption(targetMultiPv) {
+  const normalized = Math.max(1, Number(targetMultiPv) || 1);
+  if (!engine || normalized === appliedMultiPv) {
+    return;
+  }
+  engine.postMessage(`setoption name MultiPV value ${normalized}`);
+  appliedMultiPv = normalized;
+  addDiagnostic(`USIオプション更新: MultiPV=${normalized}`);
+}
+
+function collectCandidatesFromMap(candidatesMap, source, fallbackUsiMove = null) {
+  const list = Array.from(candidatesMap.values())
+    .filter((item) => item && item.move)
+    .sort((a, b) => a.multipv - b.multipv)
+    .map((item) => ({
+      ...item,
+      source,
+    }));
+
+  if (
+    list.length === 0 &&
+    fallbackUsiMove &&
+    !['resign', 'win', '(none)'].includes(fallbackUsiMove)
+  ) {
+    list.push({
+      move: fallbackUsiMove,
+      multipv: 1,
+      depth: null,
+      scoreType: 'cp',
+      scoreValue: 0,
+      rawScoreText: '0',
+      pv: [fallbackUsiMove],
+      source,
+    });
+  }
+
+  return list;
+}
+
 function requestAiMove() {
   if (
     !engineReady ||
@@ -1670,29 +1828,69 @@ function requestAiMove() {
   evaluationDepth = -1;
   setEvaluationText('—');
 
+  const selectedTime = Number.parseInt(selectedThinkTime, 10) || 0;
+  const searchPlan = planStrategySearch({
+    position: record.position,
+    moveHistory,
+    strategyId: selectedStrategyId,
+    aiColor: record.position.color,
+    thinkSeconds: selectedTime,
+    config: MIGISHIKEN_CONFIG,
+  });
+
+  const positionCommand = moveHistory.length > 0
+    ? `position startpos moves ${moveHistory.join(' ')}`
+    : 'position startpos';
+
+  activeAiSearch = {
+    phase: 'primary',
+    plan: searchPlan,
+    positionCommand,
+    selectedTime,
+    candidatesByPv: new Map(),
+    guideCandidatesByPv: new Map(),
+  };
+
   aiThinking = true;
   engineStage = 'thinking';
 
   setEngineStatus('AIエンジン：思考中...');
-  setAIStatus('AIが指し手を探索中');
+  setAIStatus(
+    searchPlan.useStrategy
+      ? `AIが戦型（${STRATEGY_OPTIONS[selectedStrategyId].label}）で探索中`
+      : 'AIが指し手を探索中'
+  );
   render();
 
   try {
-    const positionCommand = moveHistory.length > 0
-      ? `position startpos moves ${moveHistory.join(' ')}`
-      : 'position startpos';
+    if (selectedStrategyId !== 'none' && selectedTime === 0) {
+      addDiagnostic('思考時間0秒のため戦型指定を適用せず通常探索（MultiPV=1）を実行します。');
+    } else if (searchPlan.useStrategy) {
+      addDiagnostic(
+        `戦型探索開始: 戦型=${STRATEGY_OPTIONS[selectedStrategyId].label}; ` +
+        `フェーズ=${searchPlan.phase}; MultiPV=${searchPlan.multiPv}`
+      );
+    }
 
-    const selectedTime = Number.parseInt(selectedThinkTime, 10);
-
+    sendMultiPvOption(searchPlan.multiPv);
     engine.postMessage(positionCommand);
 
     if (selectedTime > 0) {
-      engine.postMessage(`go movetime ${selectedTime * 1000}`);
+      const reserveGuideBudget =
+        searchPlan.useStrategy && searchPlan.guideMoves.length > 0;
+      const primaryMs = reserveGuideBudget
+        ? Math.max(
+            MIGISHIKEN_CONFIG.openingGuide.minPrimaryMsOnOneSec,
+            selectedTime * 1000 - MIGISHIKEN_CONFIG.openingGuide.guideCheckMs
+          )
+        : selectedTime * 1000;
+      engine.postMessage(`go movetime ${primaryMs}`);
     } else {
       engine.postMessage('go depth 1');
     }
   } catch (error) {
     aiThinking = false;
+    activeAiSearch = null;
     engineStage = 'idle';
 
     setEngineStatus(
@@ -1830,43 +2028,26 @@ async function connectEngine() {
       console.log('[USI]', received);
 
       if (engineStage === 'thinking' && received.startsWith('info ')) {
-        const depthMatch = received.match(/\bdepth\s+(\d+)\b/);
-        const multiPvMatch = received.match(/\bmultipv\s+(\d+)\b/);
-        const scoreMatch = received.match(/\bscore\s+(cp|mate)\s+(-?\d+)\b/);
-        const hasBound = /\b(?:lowerbound|upperbound)\b/.test(received);
+        const parsedInfo = parseUsiInfoLine(received);
 
-        if (
-          depthMatch &&
-          (!multiPvMatch || Number(multiPvMatch[1]) === 1) &&
-          scoreMatch &&
-          !hasBound
-        ) {
-          const depth = Number(depthMatch[1]);
+        if (parsedInfo) {
+          if (activeAiSearch?.phase === 'guide-check') {
+            const existingGuide = activeAiSearch.guideCandidatesByPv.get(parsedInfo.multipv);
+            if (!existingGuide || parsedInfo.depth >= existingGuide.depth) {
+              activeAiSearch.guideCandidatesByPv.set(parsedInfo.multipv, parsedInfo);
+            }
+          } else {
+            if (activeAiSearch) {
+              const existingPrimary = activeAiSearch.candidatesByPv.get(parsedInfo.multipv);
+              if (!existingPrimary || parsedInfo.depth >= existingPrimary.depth) {
+                activeAiSearch.candidatesByPv.set(parsedInfo.multipv, parsedInfo);
+              }
+            }
 
-          if (Number.isSafeInteger(depth) && depth >= evaluationDepth) {
-            evaluationDepth = depth;
-            const score =
-              Number(scoreMatch[2]) * evaluationPerspectiveSign;
-
-            if (scoreMatch[1] === 'cp') {
-              const formatted =
-                (score > 0 ? '+' : '') + String(score);
-
-              setEvaluationText(formatted);
-            } else {
-              const rawMateText = scoreMatch[2];
-              const rawMate = Number(rawMateText);
-              const engineWins = !rawMateText.startsWith('-');
-              const senteWins = engineWins
-                ? evaluationPerspectiveSign === 1
-                : evaluationPerspectiveSign === -1;
-              const mateDescription = rawMateText === '-0'
-                ? 'エンジン側は既に詰み'
-                : `エンジン視点のUSI mate値 ${rawMate > 0 ? '+' : ''}${rawMate}`;
-
+            if (parsedInfo.multipv === 1 && parsedInfo.depth >= evaluationDepth) {
+              evaluationDepth = parsedInfo.depth;
               setEvaluationText(
-                (senteWins ? '先手勝ち' : '後手勝ち') +
-                `（${mateDescription}）`
+                formatEvaluationFromInfo(parsedInfo, evaluationPerspectiveSign)
               );
             }
           }
@@ -1874,6 +2055,7 @@ async function connectEngine() {
       }
   if (received.startsWith('bestmove') && ignoreNextBestmove) {
   ignoreNextBestmove = false;
+  activeAiSearch = null;
 
   addDiagnostic('投了後の停止応答を確認。指し手を無視しました。');
 
@@ -1891,6 +2073,8 @@ async function connectEngine() {
         );
 
         engine.postMessage('setoption name USI_Hash value 16');
+        engine.postMessage('setoption name MultiPV value 1');
+        appliedMultiPv = 1;
 
         if (engineConfig.evalDataPath) {
           engine.postMessage('setoption name Threads value 4');
@@ -1915,6 +2099,7 @@ async function connectEngine() {
         engineStage = 'idle';
         engineReady = true;
         engineSwitching = false;
+        appliedMultiPv = 1;
 
         addDiagnostic('USI応答: readyok。エンジン準備完了');
 
@@ -1936,17 +2121,89 @@ async function connectEngine() {
         const match = received.match(/^bestmove\s+(\S+)/);
         const usiMove = match?.[1];
 
-        aiThinking = false;
-        engineStage = 'idle';
         if (pauseRequested) {
+          aiThinking = false;
+          activeAiSearch = null;
+          engineStage = 'idle';
           addDiagnostic('中断要求後のbestmoveを受信。指し手を反映せず停止します。');
           completePause();
           return;
         }
+
+        if (
+          activeAiSearch &&
+          activeAiSearch.phase === 'primary' &&
+          activeAiSearch.plan.useStrategy &&
+          activeAiSearch.plan.guideMoves.length > 0 &&
+          usiMove &&
+          !['resign', 'win', '(none)'].includes(usiMove)
+        ) {
+          const primaryCandidates = collectCandidatesFromMap(
+            activeAiSearch.candidatesByPv,
+            'multipv',
+            usiMove
+          );
+
+          if (
+            !hasAnyGuideMoveInCandidates(
+              primaryCandidates,
+              activeAiSearch.plan.guideMoves
+            )
+          ) {
+            try {
+              activeAiSearch.phase = 'guide-check';
+              sendMultiPvOption(Math.min(3, activeAiSearch.plan.guideMoves.length));
+              engine.postMessage(activeAiSearch.positionCommand);
+              engine.postMessage(
+                `go movetime ${MIGISHIKEN_CONFIG.openingGuide.guideCheckMs} ` +
+                `searchmoves ${activeAiSearch.plan.guideMoves.join(' ')}`
+              );
+              addDiagnostic(
+                `序盤ガイド確認を実行: 候補=${activeAiSearch.plan.guideMoves.join(' ')}`
+              );
+              return;
+            } catch (guideError) {
+              addDiagnostic(
+                `序盤ガイド確認に失敗したため通常候補を使用します: ${guideError?.message || guideError}`
+              );
+            }
+          }
+        }
+
+        const currentSearch = activeAiSearch;
+        aiThinking = false;
+        activeAiSearch = null;
+        engineStage = 'idle';
+
         if (
           !usiMove ||
           ['resign', 'win', '(none)'].includes(usiMove)
         ) {
+          if (currentSearch?.phase === 'guide-check') {
+            const fallbackPrimary = collectCandidatesFromMap(
+              currentSearch.candidatesByPv,
+              'multipv',
+              null
+            );
+            if (fallbackPrimary.length > 0) {
+              const fallbackSelection = selectStrategicMove({
+                position: record.position,
+                candidates: fallbackPrimary,
+                strategyId: selectedStrategyId,
+                aiColor: record.position.color,
+                moveHistory,
+                thinkSeconds: currentSearch.selectedTime,
+                phase: currentSearch.plan.phase,
+                config: MIGISHIKEN_CONFIG,
+              });
+              const chosenFallback =
+                fallbackSelection.selectedMove || fallbackPrimary[0].move;
+              addDiagnostic(`AIの指し手を受信(ガイド省略): ${chosenFallback}`);
+              applyEngineMove(chosenFallback);
+              return;
+            }
+          }
+
           addDiagnostic(`通常の指し手を受信できず: ${received}`);
 
           setEngineStatus(
@@ -1958,8 +2215,68 @@ async function connectEngine() {
           return;
         }
 
-        addDiagnostic(`AIの指し手を受信: ${usiMove}`);
-        applyEngineMove(usiMove);
+        let finalUsiMove = usiMove;
+
+        if (currentSearch) {
+          const primaryCandidates = collectCandidatesFromMap(
+            currentSearch.candidatesByPv,
+            'multipv',
+            currentSearch.phase === 'primary' ? usiMove : null
+          );
+          const guideCandidates =
+            currentSearch.phase === 'guide-check'
+              ? collectCandidatesFromMap(
+                  currentSearch.guideCandidatesByPv,
+                  'guide',
+                  usiMove
+                )
+              : [];
+          const mergedCandidates = [...primaryCandidates, ...guideCandidates];
+
+          const selection = selectStrategicMove({
+            position: record.position,
+            candidates: mergedCandidates,
+            strategyId: selectedStrategyId,
+            aiColor: record.position.color,
+            moveHistory,
+            thinkSeconds: currentSearch.selectedTime,
+            phase: currentSearch.plan.useStrategy
+              ? currentSearch.plan.phase
+              : null,
+            config: MIGISHIKEN_CONFIG,
+          });
+
+          if (selection.selectedMove) {
+            finalUsiMove = selection.selectedMove;
+          }
+
+          if (selection.selectedCandidate) {
+            setEvaluationText(
+              formatEvaluationFromInfo(
+                selection.selectedCandidate,
+                evaluationPerspectiveSign
+              )
+            );
+          }
+
+          if (selection.usedStrategy || selection.reason === 'mate-priority') {
+            addDiagnostic(
+              `戦略選定[${selection.phase}]: 採用=${finalUsiMove} (${selection.reason})`
+            );
+            for (const item of selection.evaluations) {
+              const bd = item.breakdown;
+              const detail = bd
+                ? ` [成立=${bd.formation}, 貢献=${bd.targetContribution}, 実現=${bd.feasibility}, 主導=${bd.initiative}, 序盤=${bd.openingGuide}]`
+                : '';
+              addDiagnostic(
+                `  候補 ${item.move}(${item.source}): engine=${item.engineScore}, strategy=${item.strategyScore}, final=${item.finalScore}${detail}${item.rejectedByGuardrail ? ' [安全除外]' : ''}`
+              );
+            }
+          }
+        }
+
+        addDiagnostic(`AIの指し手を受信: ${finalUsiMove}`);
+        applyEngineMove(finalUsiMove);
       }
     };
 
