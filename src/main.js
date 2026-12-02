@@ -53,11 +53,22 @@ const handTypes = [
   'rook', 'bishop', 'gold', 'silver', 'knight', 'lance', 'pawn'
 ];
 
+const PROMOTED_PIECE_TYPES = new Set([
+  'promPawn',
+  'promLance',
+  'promKnight',
+  'promSilver',
+  'horse',
+  'dragon',
+]);
+
+const HOSHI_SQUARE_KEYS = new Set(['2,2', '2,5', '5,2', '5,5']);
+
 let selectedSquare = null;
 let selectedHandPiece = null;
 let pendingPromotion = null;
 let message = '先手の番です。動かす駒を選んでください。';
-let selectedThinkTime = '0秒';
+let selectedThinkTime = '1秒';
 
 const GAME_SESSION_STORAGE_KEY = 'browser-strategy-shogi-ai-session';
 const APP_SETTINGS_STORAGE_KEY =
@@ -79,13 +90,13 @@ function loadAppSettings() {
       thinkTime:
         VALID_THINK_TIMES.includes(saved?.thinkTime)
           ? saved.thinkTime
-          : '0秒',
+          : '1秒',
       strategy: normalizeStrategyId(saved?.strategy),
     };
   } catch {
     return {
       playerColor: 'black',
-      thinkTime: '0秒',
+      thinkTime: '1秒',
       strategy: DEFAULT_STRATEGY_ID,
     };
   }
@@ -143,6 +154,7 @@ let gamePaused = false;
 let pauseRequested = false;
 let resumeRequestedAfterInit = false;
 let pauseWatchdog = null;
+let diagnosticsOpen = false;
 
 function terminateRawEngine(targetEngine, listener = null, { immediate = false } = {}) {
   if (!targetEngine) return Promise.resolve();
@@ -588,6 +600,7 @@ function takeBack() {
   setAIStatus('待ったを適用しました');
   render();
 }
+// === 診断ログ関連（完成後に削除可能） START ===
 const DIAGNOSTIC_STORAGE_KEY =
   'browser-strategy-shogi-ai-diagnostics-v1';
 
@@ -660,10 +673,15 @@ addDiagnostic(
       : 'controllerなし'
   }`
 );
+// === 診断ログ関連（完成後に削除可能） END ===
+
 function setEngineStatus(text) {
   engineStatusText = text;
-  const element = document.querySelector('#engine-status');
-  if (element) element.textContent = text;
+  const summaryElement = document.querySelector('#engine-status-summary');
+  if (summaryElement) summaryElement.textContent = text;
+
+  const diagnosticElement = document.querySelector('#engine-status');
+  if (diagnosticElement) diagnosticElement.textContent = text;
 }
 
 function formatStrategyStatusLabel() {
@@ -674,12 +692,45 @@ function formatStrategyStatusLabel() {
   return label;
 }
 
+function getLastMoveDisplayText() {
+  if (moveHistory.length === 0) return '—';
+  const currentMove = record.current?.displayText;
+  if (currentMove && currentMove !== '開始局面') {
+    return currentMove;
+  }
+  return moveHistory[moveHistory.length - 1];
+}
+
 function renderMoveInformationHtml() {
+  const plyCount = Math.max(0, record.length - 1);
   return `
-    <p>手数：${Math.max(0, record.length - 1)}</p>
-    <p>戦型：${formatStrategyStatusLabel()}</p>
-    <p>評価値（先手視点・歩=100点）：<span id="evaluation-value">${evaluationText}</span></p>
-    <p>AI状態：${aiStatusText}</p>
+    <h2 class="panel-heading">対局情報</h2>
+    <dl class="info-list">
+      <div class="info-row">
+        <dt>手数</dt>
+        <dd class="tabular-nums">${plyCount}手</dd>
+      </div>
+      <div class="info-row">
+        <dt>直前の手</dt>
+        <dd class="tabular-nums">${getLastMoveDisplayText()}</dd>
+      </div>
+      <div class="info-row">
+        <dt>戦型</dt>
+        <dd>${formatStrategyStatusLabel()}</dd>
+      </div>
+      <div class="info-row">
+        <dt>評価値（先手視点・歩=100）</dt>
+        <dd class="tabular-nums"><span id="evaluation-value">${evaluationText}</span></dd>
+      </div>
+      <div class="info-row">
+        <dt>AI状態</dt>
+        <dd>${aiStatusText}</dd>
+      </div>
+      <div class="info-row">
+        <dt>エンジン接続</dt>
+        <dd id="engine-status-summary">${engineStatusText}</dd>
+      </div>
+    </dl>
   `;
 }
 
@@ -710,6 +761,57 @@ function makeElement(tag, className, text) {
 
 function squareName(row, col) {
   return `${9 - col}${String.fromCharCode(97 + row)}`;
+}
+
+function parseUsiSquare(fileChar, rankChar) {
+  const file = Number(fileChar);
+  const row = rankChar.charCodeAt(0) - 97;
+  const col = 9 - file;
+  if (
+    !Number.isInteger(file) ||
+    file < 1 ||
+    file > 9 ||
+    row < 0 ||
+    row > 8 ||
+    col < 0 ||
+    col > 8
+  ) {
+    return null;
+  }
+  return { row, col };
+}
+
+function getLastMoveCoordinates() {
+  if (moveHistory.length === 0) return null;
+  const usi = moveHistory[moveHistory.length - 1];
+  if (typeof usi !== 'string') return null;
+
+  const boardMoveMatch = usi.match(/^([1-9])([a-i])([1-9])([a-i])(\+)?$/);
+  if (boardMoveMatch) {
+    const from = parseUsiSquare(boardMoveMatch[1], boardMoveMatch[2]);
+    const to = parseUsiSquare(boardMoveMatch[3], boardMoveMatch[4]);
+    if (!from || !to) return null;
+    return {
+      from,
+      to,
+      isDrop: false,
+      promoted: Boolean(boardMoveMatch[5]),
+    };
+  }
+
+  const dropMoveMatch = usi.match(/^[PLNSGBR]\*([1-9])([a-i])$/);
+  if (dropMoveMatch) {
+    const to = parseUsiSquare(dropMoveMatch[1], dropMoveMatch[2]);
+    if (!to) return null;
+    return {
+      from: null,
+      to,
+      isDrop: true,
+      promoted: false,
+    };
+  }
+
+  return null;
 }
 
 function getPiece(row, col) {
@@ -1111,9 +1213,27 @@ if (selectedHandPiece === type) {
   render();
 }
 
-function createHand(color, label) {
-  const section = makeElement('section', 'hand-area');
-  section.appendChild(makeElement('h3', '', `${label}の持ち駒`));
+function createHand(color, label, { isOpponent = false } = {}) {
+  const isActiveTurn =
+    gameStarted &&
+    !gamePaused &&
+    !gameOver &&
+    record.position.color === color;
+  const roleLabel = color === playerColor ? 'あなた' : 'AI';
+
+  const section = makeElement(
+    'section',
+    `hand-area ${isOpponent ? 'hand-area--opponent' : 'hand-area--player'}${isActiveTurn ? ' is-active-turn' : ''}`
+  );
+
+  const header = makeElement('div', 'hand-header');
+  header.appendChild(
+    makeElement('h3', 'hand-title', `${label}（${roleLabel}）の持ち駒`)
+  );
+  if (isActiveTurn) {
+    header.appendChild(makeElement('span', 'hand-turn-indicator', '手番'));
+  }
+  section.appendChild(header);
 
   const pieces = makeElement('div', 'hand-pieces');
   const hand = handFor(color);
@@ -1124,31 +1244,41 @@ function createHand(color, label) {
     if (count <= 0) continue;
 
     hasPiece = true;
-    const button = makeElement(
-      'button',
-      'hand-piece',
-      `${pieceNames[type]} ×${count}`
-    );
+    const button = makeElement('button', 'hand-piece');
     button.type = 'button';
+    button.setAttribute(
+      'aria-label',
+      `${label}の持ち駒 ${pieceNames[type]} ${count}枚`
+    );
     button.disabled =
-  color !== record.position.color ||
-  color !== playerColor ||
-  !gameStarted ||
-  gamePaused ||
-  pauseRequested ||
-  aiThinking ||
-  gameOver;
+      color !== record.position.color ||
+      color !== playerColor ||
+      !gameStarted ||
+      gamePaused ||
+      pauseRequested ||
+      aiThinking ||
+      gameOver;
 
     if (selectedHandPiece === type && color === record.position.color) {
       button.classList.add('selected');
     }
+
+    const komaChip = makeElement(
+      'span',
+      'hand-piece-koma',
+      pieceNames[type]
+    );
+    komaChip.setAttribute('aria-hidden', 'true');
+    const countSpan = makeElement('span', 'hand-piece-count tabular-nums', `×${count}`);
+    button.appendChild(komaChip);
+    button.appendChild(countSpan);
 
     button.addEventListener('click', () => selectHandPiece(color, type));
     pieces.appendChild(button);
   }
 
   if (!hasPiece) {
-    pieces.appendChild(makeElement('span', 'empty-hand', 'なし'));
+    pieces.appendChild(makeElement('span', 'empty-hand', '持ち駒なし'));
   }
 
   section.appendChild(pieces);
@@ -1159,16 +1289,31 @@ function createBoard() {
   const board = makeElement('div', 'board');
 
   // 後手を選んだ場合は盤面を180度回転する
-  board.style.transform =
-    playerColor === 'white' ? 'rotate(180deg)' : '';
+  if (playerColor === 'white') {
+    board.classList.add('flipped');
+  }
 
   const squares = record.position.board.squares;
+  const lastMove = getLastMoveCoordinates();
 
   for (let row = 0; row < 9; row++) {
     for (let col = 0; col < 9; col++) {
       const square = makeElement('button', 'square');
       square.type = 'button';
-      square.setAttribute('aria-label', `${9 - col}筋 ${row + 1}段`);
+
+      const isSelected =
+        selectedSquare &&
+        selectedSquare.row === row &&
+        selectedSquare.col === col;
+      const isLastTo =
+        lastMove &&
+        lastMove.to.row === row &&
+        lastMove.to.col === col;
+      const isLastFrom =
+        lastMove &&
+        lastMove.from &&
+        lastMove.from.row === row &&
+        lastMove.from.col === col;
 
       square.disabled =
         !gameStarted ||
@@ -1178,29 +1323,61 @@ function createBoard() {
         aiThinking ||
         record.position.color !== playerColor;
 
-      if (
-        selectedSquare &&
-        selectedSquare.row === row &&
-        selectedSquare.col === col
-      ) {
+      if (isSelected) {
         square.classList.add('selected');
+      }
+      if (isLastTo) {
+        square.classList.add('last-move-to');
+        if (lastMove.isDrop) {
+          square.classList.add('last-move-drop');
+        }
+      }
+      if (isLastFrom) {
+        square.classList.add('last-move-from');
       }
 
       const piece = squares[row * 9 + col];
+      const pieceName = piece
+        ? (pieceNames[piece.type] ?? pieceTypeToStringForBoard(piece.type))
+        : null;
+
+      const labelParts = [`${9 - col}筋 ${row + 1}段`];
+      if (piece) {
+        labelParts.push(`${piece.color === 'black' ? '先手' : '後手'}の${pieceName}`);
+      } else {
+        labelParts.push('空き');
+      }
+      if (isLastTo) {
+        labelParts.push('直前の移動先');
+      } else if (isLastFrom) {
+        labelParts.push('直前の移動元');
+      }
+      square.setAttribute('aria-label', labelParts.join(' '));
+
+      if (HOSHI_SQUARE_KEYS.has(`${row},${col}`)) {
+        const hoshi = makeElement('span', 'board-hoshi');
+        hoshi.setAttribute('aria-hidden', 'true');
+        square.appendChild(hoshi);
+      }
+
+      if (isLastFrom && !piece) {
+        const fromMarker = makeElement('span', 'last-from-marker');
+        fromMarker.setAttribute('aria-hidden', 'true');
+        square.appendChild(fromMarker);
+      }
 
       if (piece) {
+        const pieceWrap = makeElement(
+          'span',
+          `piece-wrap${piece.color === 'white' ? ' gote' : ''}`
+        );
         const pieceElement = makeElement(
           'span',
-          'piece',
-          pieceNames[piece.type] ?? pieceTypeToStringForBoard(piece.type)
+          `piece${PROMOTED_PIECE_TYPES.has(piece.type) ? ' is-promoted' : ''}`,
+          pieceName
         );
-
-        // 後手の駒の文字を180度回転する
-        if (piece.color === 'white') {
-          pieceElement.classList.add('gote');
-        }
-
-        square.appendChild(pieceElement);
+        pieceWrap.appendChild(pieceElement);
+        square.appendChild(pieceWrap);
       }
 
       square.addEventListener('click', () => handleSquareClick(row, col));
@@ -1211,387 +1388,236 @@ function createBoard() {
   return board;
 }
 
-function createApp() {
-  const container = makeElement('main', 'container');
+function createBoardFrame(boardArea) {
+  const frame = makeElement('div', 'board-frame');
 
-  const homeLink = makeElement(
-    'a',
-    'home-link',
-    '← ホームに戻る'
-  );
+  const files =
+    playerColor === 'white'
+      ? ['1', '2', '3', '4', '5', '6', '7', '8', '9']
+      : ['9', '8', '7', '6', '5', '4', '3', '2', '1'];
 
-  homeLink.href = './index.html';
+  const ranks =
+    playerColor === 'white'
+      ? ['九', '八', '七', '六', '五', '四', '三', '二', '一']
+      : ['一', '二', '三', '四', '五', '六', '七', '八', '九'];
 
-  homeLink.addEventListener('click', (event) => {
-    if (gameStarted && !gamePaused && !gameOver) {
-      const shouldLeave = window.confirm(
-        '対局中です。ホームに戻ると現在の対局は保存されず終了します。ホームに戻りますか？'
-      );
+  const filesRow = makeElement('div', 'board-files');
+  filesRow.setAttribute('aria-hidden', 'true');
+  for (const f of files) {
+    filesRow.appendChild(makeElement('span', 'board-coord-file', f));
+  }
 
-      if (!shouldLeave) {
-        event.preventDefault();
-      }
+  const corner = makeElement('div', 'board-coord-corner');
+  corner.setAttribute('aria-hidden', 'true');
+
+  const ranksCol = makeElement('div', 'board-ranks');
+  ranksCol.setAttribute('aria-hidden', 'true');
+  for (const r of ranks) {
+    ranksCol.appendChild(makeElement('span', 'board-coord-rank', r));
+  }
+
+  frame.appendChild(filesRow);
+  frame.appendChild(corner);
+  frame.appendChild(boardArea);
+  frame.appendChild(ranksCol);
+
+  return frame;
+}
+
+function getTurnStatusSummary() {
+  if (gameOver) {
+    return { label: '対局終了', tone: 'ended' };
+  }
+  if (gamePaused) {
+    return { label: '対局中断中', tone: 'paused' };
+  }
+  if (pauseRequested) {
+    return { label: '中断待機中', tone: 'paused' };
+  }
+  if (!gameStarted) {
+    return { label: '対局準備中', tone: 'idle' };
+  }
+  if (aiThinking) {
+    return { label: 'AI思考中', tone: 'thinking' };
+  }
+  if (record.position.color === playerColor) {
+    return { label: `あなたの手番（${currentPlayerName()}）`, tone: 'player' };
+  }
+  return { label: `AIの手番（${currentPlayerName()}）`, tone: 'ai' };
+}
+
+function confirmLeaveDuringGame(event) {
+  if (gameStarted && !gamePaused && !gameOver) {
+    const shouldLeave = window.confirm(
+      '対局中です。別ページに移動すると現在の対局は保存されず終了します。移動しますか？'
+    );
+    if (!shouldLeave) {
+      event.preventDefault();
     }
+  }
+}
+
+function createTopBar() {
+  const header = makeElement('header', 'game-topbar');
+  const inner = makeElement('div', 'game-topbar-inner');
+
+  const brand = makeElement('a', 'topbar-brand home-link');
+  brand.href = './index.html';
+  brand.addEventListener('click', confirmLeaveDuringGame);
+  const brandMark = makeElement('span', 'topbar-brand-mark', '将');
+  brandMark.setAttribute('aria-hidden', 'true');
+  brand.appendChild(brandMark);
+  brand.appendChild(makeElement('span', 'topbar-brand-title', '戦型指定型将棋AI'));
+
+  const nav = makeElement('nav', 'topbar-nav');
+  nav.setAttribute('aria-label', 'メインナビゲーション');
+
+  const homeNav = makeElement('a', 'topbar-nav-link', 'ホーム');
+  homeNav.href = './index.html';
+  homeNav.addEventListener('click', confirmLeaveDuringGame);
+
+  const gameNav = makeElement('a', 'topbar-nav-link is-active', 'AI対局');
+  gameNav.href = './game.html';
+  gameNav.setAttribute('aria-current', 'page');
+
+  const analysisNav = makeElement('a', 'topbar-nav-link', '棋譜解析');
+  analysisNav.href = './analysis.html';
+  analysisNav.addEventListener('click', confirmLeaveDuringGame);
+
+  nav.appendChild(homeNav);
+  nav.appendChild(gameNav);
+  nav.appendChild(analysisNav);
+
+  const actionLink = makeElement('a', 'topbar-action', '← ホームに戻る');
+  actionLink.href = './index.html';
+  actionLink.addEventListener('click', confirmLeaveDuringGame);
+
+  inner.appendChild(brand);
+  inner.appendChild(nav);
+  inner.appendChild(actionLink);
+  header.appendChild(inner);
+
+  return header;
+}
+
+// === 診断ログUI（完成後に削除可能） START ===
+function createDiagnosticSection() {
+  const section = makeElement('section', 'diagnostic-section');
+  section.setAttribute('data-diagnostic-section', '');
+
+  const details = makeElement('details', 'diagnostic-details');
+  details.open = diagnosticsOpen;
+  details.addEventListener('toggle', () => {
+    diagnosticsOpen = details.open;
   });
 
-  container.appendChild(homeLink);
-
-  container.appendChild(makeElement('h1', '', '戦型指定型将棋AI'));
-  container.appendChild(makeElement('p', 'subtitle', '駒の移動テスト版'));
-
-  const status = makeElement('section', 'status');
-  status.innerHTML = `
-    <h2>システム診断</h2>
-    <p id="browser-status"></p>
-    <p id="base-status"></p>
-    <p id="engine-status">${engineStatusText}</p>
-    <p id="isolation-status"></p>
-    <p id="wasm-status"></p>
-    <p id="diagnostic-boot"></p>
-<pre id="diagnostic-log" style="white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow-y: auto; font-size: 12px;"></pre>
-  `;
-  container.appendChild(status);
-
-  const controls = makeElement('section', 'controls');
-  controls.innerHTML = `
-    <label>手番
-      <select id="turn-select">
-        <option value="black">先手</option>
-        <option value="white">後手</option>
-      </select>
-    </label>
-    <label>戦型
-      <select id="strategy-select">
-        <option value="none">指定なし</option>
-        <option value="migishiken">右四間飛車</option>
-      </select>
-    </label>
-    <label>エンジン
-  <select id="engine-select">
-    <option value="suishou">水匠</option>
-    <option value="mini">つようら王11mini</option>
-    <option value="micro">つようら王11micro</option>
-  </select>
-</label>
-    <label>思考時間
-      <select id="think-time-select">
-        <option>0秒</option>
-        <option>1秒</option>
-        <option>2秒</option>
-        <option>3秒</option>
-        <option>4秒</option>
-        <option>5秒</option>
-       </select>
-    </label>
-  `;
-
-  const engineSelect = controls.querySelector('#engine-select');
-
-engineSelect.value = selectedEngineId;
-engineSelect.disabled =
-  engineSwitching ||
-  (gameStarted && !gamePaused) ||
-  resumeRequestedAfterInit ||
-  pauseRequested ||
-  ignoreNextBestmove ||
-  gameOver;
-
-engineSelect.addEventListener('change', async () => {
-  if (
-    engineSwitching ||
-    (gameStarted && !gamePaused) ||
-    resumeRequestedAfterInit ||
-    pauseRequested ||
-    ignoreNextBestmove ||
-    gameOver
-  ) {
-    engineSelect.value = selectedEngineId;
-    return;
-  }
-
-  const nextEngineId = engineSelect.value;
-  const previousEngineId = selectedEngineId;
-
-  if (!Object.hasOwn(ENGINE_CONFIGS, nextEngineId)) {
-    engineSelect.value = selectedEngineId;
-    return;
-  }
-
-  try {
-    localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
-  } catch (error) {
-    message = 'エンジン設定を保存できませんでした。';
-    engineSelect.value = selectedEngineId;
-    render();
-    return;
-  }
-
-  selectedEngineId = nextEngineId;
-
-  if (gamePaused && !savePausedGameSession()) {
-    selectedEngineId = previousEngineId;
-    engineSelect.value = previousEngineId;
-
-    try {
-      localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
-    } catch (error) {
-      console.error('エンジン設定の復元に失敗しました:', error);
-    }
-
-    message = '中断中の対局状態を保存できませんでした。';
-    render();
-    return;
-  }
-
-  engineSwitching = true;
-  resumeRequestedAfterInit = false;
-  setEvaluationText('—');
-
-  const needsPageReload = hasLoadedEngineInPage || engine !== null;
-  const disposePromise = disposeEngine({ immediate: false });
-  const scheduledToken = engineInitToken;
-
-  engineStage = 'loading';
-  setEngineStatus('AIエンジン：前エンジンを終了しています...');
-  setAIStatus('メモリ解放待ち');
-  render();
-
-  await disposePromise;
-
-  if (scheduledToken !== engineInitToken) {
-    engineSwitching = false;
-    render();
-    return;
-  }
-
-  if (!needsPageReload) {
-    if (gamePaused) {
-      engineSwitching = false;
-      engineStage = 'idle';
-      setEngineStatus(
-        `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
-      );
-      setAIStatus('対局中断中');
-      message = `エンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「対局再開」で続行できます。`;
-      render();
-      return;
-    }
-
-    setEngineStatus(
-      `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え中...`
-    );
-    setAIStatus('エンジン切り替え中');
-    render();
-    void startEngineSafely();
-    return;
-  }
-
-  setEngineStatus(
-    `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
+  const summary = makeElement(
+    'summary',
+    'diagnostic-summary',
+    'システム診断・開発ログ（クリックで開閉）'
   );
-  setAIStatus('ページを再構成中');
-  render();
+  details.appendChild(summary);
 
-  engineSwitchTimer = window.setTimeout(() => {
-    engineSwitchTimer = null;
-    if (scheduledToken !== engineInitToken) {
-      engineSwitching = false;
-      render();
-      return;
-    }
+  const body = makeElement('div', 'status diagnostic-body');
+  body.innerHTML = `
+    <div class="diagnostic-grid">
+      <p id="browser-status"></p>
+      <p id="base-status"></p>
+      <p id="engine-status">${engineStatusText}</p>
+      <p id="isolation-status"></p>
+      <p id="wasm-status"></p>
+      <p id="diagnostic-boot"></p>
+    </div>
+    <pre id="diagnostic-log" class="diagnostic-log"></pre>
+  `;
 
-    try {
-      window.location.reload();
-    } catch {
-      void startEngineSafely();
-    }
-  }, ENGINE_SWITCH_COOLDOWN_MS);
-});
+  details.appendChild(body);
+  section.appendChild(details);
+  return section;
+}
 
-  const thinkTimeSelect = controls.querySelector('#think-time-select');
-
-thinkTimeSelect.value = selectedThinkTime;
-thinkTimeSelect.disabled =
-  (gameStarted && !gamePaused) ||
-  resumeRequestedAfterInit ||
-  pauseRequested ||
-  gameOver;
-
-thinkTimeSelect.addEventListener('change', () => {
-  if (
-    (gameStarted && !gamePaused) ||
-    resumeRequestedAfterInit ||
-    pauseRequested ||
-    gameOver
-  ) {
-    thinkTimeSelect.value = selectedThinkTime;
-    return;
+function syncDiagnosticSection() {
+  const browserStatus = document.querySelector('#browser-status');
+  if (browserStatus) {
+    browserStatus.textContent =
+      `ブラウザ：${navigator.userAgent.includes('Safari') ? 'Safari系ブラウザ' : '確認済み'}`;
   }
 
-  selectedThinkTime = thinkTimeSelect.value;
-
-  saveAppSettings();
-
-  if (gamePaused) {
-    if (!savePausedGameSession()) {
-      message = '中断中の対局設定を保存できませんでした。';
-      render();
-    }
-  }
-});
-const strategySelect = controls.querySelector('#strategy-select');
-
-strategySelect.value = selectedStrategyId;
-strategySelect.disabled = gameStarted || aiThinking || gameOver;
-
-strategySelect.addEventListener('change', () => {
-  if (gameStarted || aiThinking || gameOver) {
-    strategySelect.value = selectedStrategyId;
-    return;
+  const baseStatus = document.querySelector('#base-status');
+  if (baseStatus) {
+    baseStatus.textContent = `ページベース：${import.meta.env.BASE_URL}`;
   }
 
-  selectedStrategyId = normalizeStrategyId(strategySelect.value);
-  saveAppSettings();
-
-  message = `戦型「${STRATEGY_OPTIONS[selectedStrategyId].label}」を選択しました。`;
-  render();
-});
-
-const turnSelect = controls.querySelector('#turn-select');
-
-turnSelect.value = playerColor;
-turnSelect.disabled = gameStarted || aiThinking || gameOver;
-
-turnSelect.addEventListener('change', () => {
-  if (gameStarted || aiThinking || gameOver) return;
-
-  playerColor = turnSelect.value;
-  saveAppSettings();
-
-  message = `${playerColor === 'black' ? '先手' : '後手'}を選択しました。`;
-  render();
-});
-  container.appendChild(controls);
-
-  const startAiButton = makeElement(
-  'button',
-  'start-ai-button',
-  gameStarted
-    ? (gamePaused ? '対局再開' : '対局を中断')
-    : '対局を開始'
-);
-
-startAiButton.type = 'button';
-startAiButton.disabled =
-  gameOver ||
-  engineSwitching ||
-  ignoreNextBestmove ||
-  resumeRequestedAfterInit ||
-  (gameStarted
-    ? pauseRequested
-    : (!engineReady || aiThinking));
-
-startAiButton.addEventListener('click', () => {
-  if (gameOver || engineSwitching) return;
-
-  if (gameStarted) {
-    if (gamePaused) {
-      resumeGame();
-    } else if (!pauseRequested) {
-      pauseGame();
-    }
-    return;
+  const isolationStatus = document.querySelector('#isolation-status');
+  if (isolationStatus) {
+    isolationStatus.textContent =
+      `クロスオリジン分離：${window.crossOriginIsolated ? '有効' : '無効'}`;
   }
 
-  if (!engineReady || aiThinking || ignoreNextBestmove) return;
-
-  setEvaluationText('—');
-  gameStarted = true;
-
-  if (record.position.color === playerColor) {
-    message = `${playerColor === 'black' ? '先手' : '後手'}の番です。駒を選んでください。`;
-    render();
-    return;
+  const wasmStatus = document.querySelector('#wasm-status');
+  if (wasmStatus) {
+    wasmStatus.textContent =
+      `SharedArrayBuffer：${typeof SharedArrayBuffer !== 'undefined' ? '利用可能' : '利用不可'}`;
   }
 
-  message = 'AIが初手を考えています。';
-  render();
-  requestAiMove();
-});
+  const diagnosticBoot = document.querySelector('#diagnostic-boot');
+  if (diagnosticBoot) {
+    diagnosticBoot.textContent =
+      `起動回数（保存データ）：${diagnosticState.bootCount}`;
+  }
 
-container.appendChild(startAiButton);
+  const diagnosticLog = document.querySelector('#diagnostic-log');
+  if (diagnosticLog) {
+    diagnosticLog.textContent = diagnosticState.entries.join('\n');
+  }
+}
+// === 診断ログUI（完成後に削除可能） END ===
+
+function createApp() {
+  const pageShell = makeElement('div', 'game-page-shell');
+  pageShell.appendChild(createTopBar());
+
+  const container = makeElement('main', 'container');
+  const workspace = makeElement('div', 'game-workspace');
+
+  // --- 左カラム：持ち駒台 ＋ 座標付き将棋盤 ---
+  const boardColumn = makeElement('div', 'board-column');
 
   if (playerColor === 'white') {
-  // プレイヤーが後手なら、上側は先手の持ち駒
-  container.appendChild(createHand('black', '先手'));
-} else {
-  // プレイヤーが先手なら、上側は後手の持ち駒
-  container.appendChild(createHand('white', '後手'));
-}
-  container.appendChild(makeElement('h2', '', '盤面'));
-  container.appendChild(makeElement('p', 'move-message', message));
+    boardColumn.appendChild(createHand('black', '先手', { isOpponent: true }));
+  } else {
+    boardColumn.appendChild(createHand('white', '後手', { isOpponent: true }));
+  }
+
   const boardArea = makeElement('div', 'board-area');
-boardArea.appendChild(createBoard());
+  boardArea.appendChild(createBoard());
 
-if (gameOver) {
-  const overlay = makeElement('section', 'game-over-overlay');
+  if (gameOver) {
+    const overlay = makeElement('section', 'game-over-overlay');
+    overlay.setAttribute('role', 'status');
+    overlay.setAttribute('aria-live', 'assertive');
 
-  overlay.setAttribute('role', 'status');
-  overlay.setAttribute('aria-live', 'assertive');
+    overlay.appendChild(makeElement('h2', 'game-over-title', gameOverTitle));
+    overlay.appendChild(makeElement('p', 'game-over-detail', gameOverDetail));
 
-  overlay.appendChild(
-    makeElement('h2', 'game-over-title', gameOverTitle)
-  );
+    const returnButton = makeElement(
+      'button',
+      'game-over-button',
+      '対局設定に戻る'
+    );
+    returnButton.type = 'button';
+    returnButton.addEventListener('click', returnToGameSetup);
 
-  overlay.appendChild(
-    makeElement('p', 'game-over-detail', gameOverDetail)
-  );
-
-  const returnButton = makeElement(
-    'button',
-    'game-over-button',
-    '対局設定に戻る'
-  );
-
-  returnButton.type = 'button';
-  returnButton.addEventListener('click', returnToGameSetup);
-
-  overlay.appendChild(returnButton);
-  boardArea.appendChild(overlay);
-}
-
-container.appendChild(boardArea);
-  if (playerColor === 'white') {
-  // プレイヤーが後手なら、下側は後手の持ち駒
-  container.appendChild(createHand('white', '後手'));
-} else {
-  // プレイヤーが先手なら、下側は先手の持ち駒
-  container.appendChild(createHand('black', '先手'));
-}
-const waitButton = makeElement('button', 'wait-button', '待った');
-waitButton.type = 'button';
-
-waitButton.disabled =
-  !gameStarted ||
-  gamePaused ||
-  pauseRequested ||
-  aiThinking ||
-  pendingPromotion ||
-  moveHistory.length < (playerColor === 'black' ? 2 : 3) ||
-  gameOver;
-
-waitButton.addEventListener('click', takeBack);
-container.appendChild(waitButton);
-  const information = makeElement('section', 'information');
-  information.id = 'move-information';
-  information.innerHTML = renderMoveInformationHtml();
-  container.appendChild(information);
+    overlay.appendChild(returnButton);
+    boardArea.appendChild(overlay);
+  }
 
   if (pendingPromotion) {
     const choices = makeElement('div', 'promotion-choices');
-    choices.appendChild(makeElement('span', '', '成りを選択：'));
+    choices.appendChild(makeElement('span', 'promotion-label', '成りを選択'));
 
-    const promoteButton = makeElement('button', '', '成る');
+    const buttonsRow = makeElement('div', 'promotion-buttons');
+    const promoteButton = makeElement('button', 'promotion-btn-promote', '成る');
     promoteButton.type = 'button';
     promoteButton.addEventListener('click', () => {
       const pending = pendingPromotion;
@@ -1604,10 +1630,10 @@ container.appendChild(waitButton);
         true
       );
     });
-    choices.appendChild(promoteButton);
+    buttonsRow.appendChild(promoteButton);
 
-        if (pendingPromotion.normalValid) {
-      const normalButton = makeElement('button', '', '成らない');
+    if (pendingPromotion.normalValid) {
+      const normalButton = makeElement('button', 'promotion-btn-normal', '成らない');
       normalButton.type = 'button';
       normalButton.addEventListener('click', () => {
         const pending = pendingPromotion;
@@ -1620,71 +1646,373 @@ container.appendChild(waitButton);
           false
         );
       });
-      choices.appendChild(normalButton);
+      buttonsRow.appendChild(normalButton);
     }
 
-    // 駒を移動させず、成りの選択を取り消す
-    const cancelButton = makeElement('button', '', 'キャンセル');
+    const cancelButton = makeElement('button', 'promotion-btn-cancel', 'キャンセル');
     cancelButton.type = 'button';
     cancelButton.addEventListener('click', () => {
       clearSelection();
       message = '駒の移動をキャンセルしました。';
       render();
     });
-    choices.appendChild(cancelButton);
+    buttonsRow.appendChild(cancelButton);
 
+    choices.appendChild(buttonsRow);
     boardArea.appendChild(choices);
   }
 
+  boardColumn.appendChild(createBoardFrame(boardArea));
+
+  if (playerColor === 'white') {
+    boardColumn.appendChild(createHand('white', '後手', { isOpponent: false }));
+  } else {
+    boardColumn.appendChild(createHand('black', '先手', { isOpponent: false }));
+  }
+
+  const boardLegend = makeElement('div', 'board-legend');
+  boardLegend.innerHTML = `
+    <span class="legend-item"><span class="legend-swatch legend-swatch--to" aria-hidden="true"></span>1手前の移動先</span>
+    <span class="legend-item"><span class="legend-swatch legend-swatch--from" aria-hidden="true"></span>移動前のマス</span>
+    <span class="legend-item"><span class="legend-swatch legend-swatch--selected" aria-hidden="true"></span>選択中</span>
+  `;
+  boardColumn.appendChild(boardLegend);
+
+  // --- 右カラム：手番バナー・操作ボタン・対局情報・対局設定 ---
+  const controlColumn = makeElement('aside', 'control-column');
+
+  const statusActionCard = makeElement('section', 'panel-card status-action-card');
+  const turnSummary = getTurnStatusSummary();
+  const turnBanner = makeElement('div', `turn-banner is-${turnSummary.tone}`);
+  turnBanner.appendChild(makeElement('div', 'turn-state-label', turnSummary.label));
+  turnBanner.appendChild(makeElement('p', 'move-message', message));
+  statusActionCard.appendChild(turnBanner);
+
+  const startAiButton = makeElement(
+    'button',
+    `start-ai-button${gameStarted && !gamePaused ? ' is-pause-mode' : ''}`,
+    gameStarted
+      ? (gamePaused ? '対局再開' : '対局を中断')
+      : '対局を開始'
+  );
+  startAiButton.type = 'button';
+  startAiButton.disabled =
+    gameOver ||
+    engineSwitching ||
+    ignoreNextBestmove ||
+    resumeRequestedAfterInit ||
+    (gameStarted
+      ? pauseRequested
+      : (!engineReady || aiThinking));
+
+  startAiButton.addEventListener('click', () => {
+    if (gameOver || engineSwitching) return;
+
+    if (gameStarted) {
+      if (gamePaused) {
+        resumeGame();
+      } else if (!pauseRequested) {
+        pauseGame();
+      }
+      return;
+    }
+
+    if (!engineReady || aiThinking || ignoreNextBestmove) return;
+
+    setEvaluationText('—');
+    gameStarted = true;
+
+    if (record.position.color === playerColor) {
+      message = `${playerColor === 'black' ? '先手' : '後手'}の番です。駒を選んでください。`;
+      render();
+      return;
+    }
+
+    message = 'AIが初手を考えています。';
+    render();
+    requestAiMove();
+  });
+  statusActionCard.appendChild(startAiButton);
+
+  const secondaryActions = makeElement('div', 'secondary-actions');
+
+  const waitButton = makeElement('button', 'wait-button', '待った');
+  waitButton.type = 'button';
+  waitButton.disabled =
+    !gameStarted ||
+    gamePaused ||
+    pauseRequested ||
+    aiThinking ||
+    pendingPromotion ||
+    moveHistory.length < (playerColor === 'black' ? 2 : 3) ||
+    gameOver;
+  waitButton.addEventListener('click', takeBack);
+  secondaryActions.appendChild(waitButton);
+
   const resignButton = makeElement('button', 'resign-button', '投了');
-resignButton.type = 'button';
-resignButton.disabled =
-  !gameStarted ||
-  gamePaused ||
-  pauseRequested ||
-  gameOver;
+  resignButton.type = 'button';
+  resignButton.disabled =
+    !gameStarted ||
+    gamePaused ||
+    pauseRequested ||
+    gameOver;
+  resignButton.addEventListener('click', resignGame);
+  secondaryActions.appendChild(resignButton);
 
-resignButton.addEventListener('click', resignGame);
+  statusActionCard.appendChild(secondaryActions);
+  controlColumn.appendChild(statusActionCard);
 
-container.appendChild(resignButton);
+  const information = makeElement('section', 'panel-card information');
+  information.id = 'move-information';
+  information.innerHTML = renderMoveInformationHtml();
+  controlColumn.appendChild(information);
 
-// 以前のリセットボタンと同じ位置に配置する
-container.insertBefore(
-  resignButton,
-  container.querySelector('.hand-area')
-);
+  const controls = makeElement('section', 'panel-card controls');
+  controls.innerHTML = `
+    <div class="controls-header">
+      <h2 class="panel-heading">対局設定</h2>
+      <span class="controls-lock-note">${
+        gameStarted && !gamePaused && !gameOver ? '対局中は固定' : '変更可能'
+      }</span>
+    </div>
+    <div class="controls-grid">
+      <label class="control-field">
+        <span>手番</span>
+        <select id="turn-select">
+          <option value="black">先手</option>
+          <option value="white">後手</option>
+        </select>
+      </label>
+      <label class="control-field">
+        <span>戦型</span>
+        <select id="strategy-select">
+          <option value="none">指定なし</option>
+          <option value="migishiken">右四間飛車</option>
+        </select>
+      </label>
+      <label class="control-field">
+        <span>エンジン</span>
+        <select id="engine-select">
+          <option value="suishou">水匠</option>
+          <option value="mini">つようら王11mini</option>
+          <option value="micro">つようら王11micro</option>
+        </select>
+      </label>
+      <label class="control-field">
+        <span>思考時間</span>
+        <select id="think-time-select">
+          <option>0秒</option>
+          <option>1秒</option>
+          <option>2秒</option>
+          <option>3秒</option>
+          <option>4秒</option>
+          <option>5秒</option>
+        </select>
+      </label>
+    </div>
+  `;
 
-return container;
+  const engineSelect = controls.querySelector('#engine-select');
+  engineSelect.value = selectedEngineId;
+  engineSelect.disabled =
+    engineSwitching ||
+    (gameStarted && !gamePaused) ||
+    resumeRequestedAfterInit ||
+    pauseRequested ||
+    ignoreNextBestmove ||
+    gameOver;
+
+  engineSelect.addEventListener('change', async () => {
+    if (
+      engineSwitching ||
+      (gameStarted && !gamePaused) ||
+      resumeRequestedAfterInit ||
+      pauseRequested ||
+      ignoreNextBestmove ||
+      gameOver
+    ) {
+      engineSelect.value = selectedEngineId;
+      return;
+    }
+
+    const nextEngineId = engineSelect.value;
+    const previousEngineId = selectedEngineId;
+
+    if (!Object.hasOwn(ENGINE_CONFIGS, nextEngineId)) {
+      engineSelect.value = selectedEngineId;
+      return;
+    }
+
+    try {
+      localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
+    } catch (error) {
+      message = 'エンジン設定を保存できませんでした。';
+      engineSelect.value = selectedEngineId;
+      render();
+      return;
+    }
+
+    selectedEngineId = nextEngineId;
+
+    if (gamePaused && !savePausedGameSession()) {
+      selectedEngineId = previousEngineId;
+      engineSelect.value = previousEngineId;
+
+      try {
+        localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
+      } catch (error) {
+        console.error('エンジン設定の復元に失敗しました:', error);
+      }
+
+      message = '中断中の対局状態を保存できませんでした。';
+      render();
+      return;
+    }
+
+    engineSwitching = true;
+    resumeRequestedAfterInit = false;
+    setEvaluationText('—');
+
+    const needsPageReload = hasLoadedEngineInPage || engine !== null;
+    const disposePromise = disposeEngine({ immediate: false });
+    const scheduledToken = engineInitToken;
+
+    engineStage = 'loading';
+    setEngineStatus('AIエンジン：前エンジンを終了しています...');
+    setAIStatus('メモリ解放待ち');
+    render();
+
+    await disposePromise;
+
+    if (scheduledToken !== engineInitToken) {
+      engineSwitching = false;
+      render();
+      return;
+    }
+
+    if (!needsPageReload) {
+      if (gamePaused) {
+        engineSwitching = false;
+        engineStage = 'idle';
+        setEngineStatus(
+          `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
+        );
+        setAIStatus('対局中断中');
+        message = `エンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「対局再開」で続行できます。`;
+        render();
+        return;
+      }
+
+      setEngineStatus(
+        `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え中...`
+      );
+      setAIStatus('エンジン切り替え中');
+      render();
+      void startEngineSafely();
+      return;
+    }
+
+    setEngineStatus(
+      `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
+    );
+    setAIStatus('ページを再構成中');
+    render();
+
+    engineSwitchTimer = window.setTimeout(() => {
+      engineSwitchTimer = null;
+      if (scheduledToken !== engineInitToken) {
+        engineSwitching = false;
+        render();
+        return;
+      }
+
+      try {
+        window.location.reload();
+      } catch {
+        void startEngineSafely();
+      }
+    }, ENGINE_SWITCH_COOLDOWN_MS);
+  });
+
+  const thinkTimeSelect = controls.querySelector('#think-time-select');
+  thinkTimeSelect.value = selectedThinkTime;
+  thinkTimeSelect.disabled =
+    (gameStarted && !gamePaused) ||
+    resumeRequestedAfterInit ||
+    pauseRequested ||
+    gameOver;
+
+  thinkTimeSelect.addEventListener('change', () => {
+    if (
+      (gameStarted && !gamePaused) ||
+      resumeRequestedAfterInit ||
+      pauseRequested ||
+      gameOver
+    ) {
+      thinkTimeSelect.value = selectedThinkTime;
+      return;
+    }
+
+    selectedThinkTime = thinkTimeSelect.value;
+    saveAppSettings();
+
+    if (gamePaused) {
+      if (!savePausedGameSession()) {
+        message = '中断中の対局設定を保存できませんでした。';
+        render();
+      }
+    }
+  });
+
+  const strategySelect = controls.querySelector('#strategy-select');
+  strategySelect.value = selectedStrategyId;
+  strategySelect.disabled = gameStarted || aiThinking || gameOver;
+
+  strategySelect.addEventListener('change', () => {
+    if (gameStarted || aiThinking || gameOver) {
+      strategySelect.value = selectedStrategyId;
+      return;
+    }
+
+    selectedStrategyId = normalizeStrategyId(strategySelect.value);
+    saveAppSettings();
+
+    message = `戦型「${STRATEGY_OPTIONS[selectedStrategyId].label}」を選択しました。`;
+    render();
+  });
+
+  const turnSelect = controls.querySelector('#turn-select');
+  turnSelect.value = playerColor;
+  turnSelect.disabled = gameStarted || aiThinking || gameOver;
+
+  turnSelect.addEventListener('change', () => {
+    if (gameStarted || aiThinking || gameOver) return;
+
+    playerColor = turnSelect.value;
+    saveAppSettings();
+
+    message = `${playerColor === 'black' ? '先手' : '後手'}を選択しました。`;
+    render();
+  });
+
+  controlColumn.appendChild(controls);
+
+  workspace.appendChild(boardColumn);
+  workspace.appendChild(controlColumn);
+  container.appendChild(workspace);
+
+  // === 診断ログ表示（完成後に削除可能） ===
+  container.appendChild(createDiagnosticSection());
+
+  pageShell.appendChild(container);
+  return pageShell;
 }
 
 function render() {
   app.replaceChildren(createApp());
-
-  document.querySelector('#browser-status').textContent =
-    `ブラウザ：${navigator.userAgent.includes('Safari') ? 'Safari系ブラウザ' : '確認済み'}`;
-
-  document.querySelector('#base-status').textContent =
-    `ページベース：${import.meta.env.BASE_URL}`;
-
-  document.querySelector('#isolation-status').textContent =
-    `クロスオリジン分離：${window.crossOriginIsolated ? '有効' : '無効'}`;
-
-  document.querySelector('#wasm-status').textContent =
-    `SharedArrayBuffer：${typeof SharedArrayBuffer !== 'undefined' ? '利用可能' : '利用不可'}`;
-    const diagnosticBoot = document.querySelector('#diagnostic-boot');
-
-if (diagnosticBoot) {
-  diagnosticBoot.textContent =
-    `起動回数（保存データ）：${diagnosticState.bootCount}`;
+  syncDiagnosticSection();
 }
 
-const diagnosticLog = document.querySelector('#diagnostic-log');
-
-if (diagnosticLog) {
-  diagnosticLog.textContent =
-    diagnosticState.entries.join('\n');
-}
-}
 restorePausedGameSession();
 render();
 
