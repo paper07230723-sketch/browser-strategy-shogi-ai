@@ -49,6 +49,32 @@ const HAND_PIECES = [
   PieceType.PAWN,
 ];
 
+const PROMOTED_PIECE_TYPES = new Set([
+  PieceType.PROM_PAWN,
+  PieceType.PROM_LANCE,
+  PieceType.PROM_KNIGHT,
+  PieceType.PROM_SILVER,
+  PieceType.HORSE,
+  PieceType.DRAGON,
+]);
+
+const HOSHI_SQUARE_KEYS = new Set(["2,2", "2,5", "5,2", "5,5"]);
+
+const SAMPLE_KIF_TEXT = `手合割：平手
+先手：先手
+後手：後手
+手数----指手---------消費時間--
+   1 ７六歩(77)
+   2 ３四歩(33)
+   3 ２六歩(27)
+   4 ４四歩(43)
+   5 ４八銀(39)
+   6 ４二飛(82)
+   7 ２五歩(26)
+   8 ３三角(22)
+   9 ６八玉(59)
+  10 ６二玉(51)`;
+
 const state = {
   record: null,
   moveNodes: [],
@@ -57,6 +83,8 @@ const state = {
   analysisCancelled: false,
   analysisResults: [],
   showChartMarkers: false,
+  boardFlipped: false,
+  kifuInputCollapsed: false,
 };
 
 const enginePool = [];
@@ -78,251 +106,329 @@ const element = (tag, className, text) => {
   return node;
 };
 
-// 画面の基本構造
 app.innerHTML = `
-  <main class="analysis-shell">
+  <div class="analysis-page-shell">
+    <header class="site-topbar">
+      <div class="site-topbar-inner">
+        <a class="topbar-brand" href="./index.html">
+          <span class="topbar-brand-mark" aria-hidden="true">将</span>
+          <span class="topbar-brand-title">戦型指定型将棋AI</span>
+        </a>
 
-    <header class="analysis-header">
-      <a class="analysis-back-link" href="./index.html">
-        ← ホームに戻る
-      </a>
+        <nav class="topbar-nav" aria-label="メインナビゲーション">
+          <a class="topbar-nav-link" href="./index.html">ホーム</a>
+          <a class="topbar-nav-link" href="./game.html">AI対局</a>
+          <a class="topbar-nav-link is-active" href="./analysis.html" aria-current="page">棋譜解析</a>
+        </nav>
 
-      <h1>棋譜解析</h1>
-
-      <p class="analysis-description">
-        KIF形式の棋譜を貼り付けて、盤面と指し手を確認できます。
-      </p>
+        <a class="topbar-action" href="./game.html">AI対局へ →</a>
+      </div>
     </header>
 
-    <section class="analysis-card analysis-input-card">
-      <h2>棋譜の読み込み</h2>
+    <main class="analysis-shell">
+      <header class="analysis-header">
+        <div class="analysis-header-text">
+          <h1>棋譜解析</h1>
+          <p class="analysis-description">
+            KIF形式の棋譜を読み込み、五角形盤面での局面確認とAIエンジンによる形勢・悪手解析を行えます。
+          </p>
+        </div>
+      </header>
 
-      <p class="analysis-input-help">
-        KIF形式の棋譜テキストを貼り付けてください。
-        ファイルのアップロードには対応していません。
-      </p>
-
-      <textarea
-        id="kifu-input"
-        class="analysis-kifu-input"
-        placeholder="手合割：平手&#10;先手：先手&#10;後手：後手&#10;手数----指手---------消費時間--&#10;1 ７六歩(77)&#10;2 ３四歩(33)"
-        spellcheck="false"
-        aria-label="KIF棋譜テキスト"
-      ></textarea>
-
-      <div class="analysis-actions">
-        <button
-          type="button"
-          id="load-kifu"
-          class="analysis-button analysis-button--primary"
-        >
-          棋譜を読み込む
-        </button>
-
-        <button
-          type="button"
-          id="clear-kifu"
-          class="analysis-button"
-        >
-          クリア
-        </button>
-      </div>
-
-      <div
-        id="analysis-notice"
-        class="analysis-notice"
-        role="status"
-        aria-live="polite"
-      >
-        棋譜テキストを貼り付けてください。
-      </div>
-    </section>
-
-    <div class="analysis-layout">
-
-      <section class="analysis-card analysis-board-card">
-        <h2>盤面</h2>
-
-        <div
-          id="analysis-record-meta"
-          class="analysis-record-meta"
-        >
-          棋譜はまだ読み込まれていません。
+      <section class="analysis-card analysis-input-card">
+        <div class="analysis-input-header">
+          <div class="analysis-input-heading">
+            <h2>棋譜の読み込み</h2>
+            <p class="analysis-input-help">
+              KIF形式の棋譜テキストを貼り付けて読み込んでください（ブラウザ内で解析するため外部送信されません）。
+            </p>
+          </div>
+          <button
+            type="button"
+            id="toggle-kifu-input"
+            class="analysis-toggle-button"
+            aria-expanded="true"
+            aria-controls="analysis-input-body"
+          >
+            入力欄を折りたたむ
+          </button>
         </div>
 
-        <div class="analysis-board-area">
+        <div id="analysis-input-body" class="analysis-input-body">
+          <textarea
+            id="kifu-input"
+            class="analysis-kifu-input"
+            placeholder="手合割：平手&#10;先手：先手&#10;後手：後手&#10;手数----指手---------消費時間--&#10;1 ７六歩(77)&#10;2 ３四歩(33)"
+            spellcheck="false"
+            aria-label="KIF棋譜テキスト"
+          ></textarea>
 
-          <div id="analysis-hand-white" class="analysis-hand">
-            <div class="analysis-hand-title">後手の持ち駒</div>
+          <div class="analysis-actions">
+            <button
+              type="button"
+              id="load-kifu"
+              class="analysis-button analysis-button--primary"
+            >
+              棋譜を読み込む
+            </button>
+
+            <button
+              type="button"
+              id="load-sample-kifu"
+              class="analysis-button"
+            >
+              サンプル棋譜を入力
+            </button>
+
+            <button
+              type="button"
+              id="clear-kifu"
+              class="analysis-button"
+            >
+              クリア
+            </button>
+          </div>
+        </div>
+
+        <div
+          id="analysis-notice"
+          class="analysis-notice"
+          role="status"
+          aria-live="polite"
+        >
+          棋譜テキストを貼り付けてください。
+        </div>
+      </section>
+
+      <div class="analysis-layout">
+        <section class="analysis-card analysis-board-card">
+          <div class="analysis-board-header">
+            <div class="analysis-board-title-group">
+              <h2>盤面</h2>
+              <div
+                id="analysis-record-meta"
+                class="analysis-record-meta tabular-nums"
+              >
+                棋譜はまだ読み込まれていません。
+              </div>
+            </div>
+            <button
+              type="button"
+              id="flip-board"
+              class="analysis-flip-button"
+              aria-pressed="false"
+            >
+              盤面反転
+            </button>
           </div>
 
-          <div
-            id="analysis-board"
-            class="analysis-board"
-            role="grid"
-            aria-label="将棋盤"
-          >
-            <div class="analysis-placeholder">
-              棋譜を読み込むと盤面が表示されます。
+          <div class="analysis-board-area">
+            <div id="analysis-hand-top" class="hand-area hand-area--opponent">
+              <div id="analysis-hand-white"></div>
+            </div>
+
+            <div class="board-frame">
+              <div id="analysis-board-files" class="board-files" aria-hidden="true"></div>
+              <div class="board-coord-corner" aria-hidden="true"></div>
+              <div class="board-area">
+                <div
+                  id="analysis-board"
+                  class="analysis-board"
+                  role="grid"
+                  aria-label="将棋盤"
+                ></div>
+                <div
+                  id="analysis-board-empty-overlay"
+                  class="analysis-board-empty-overlay"
+                >
+                  <p>KIF棋譜を読み込むと盤面と指し手が表示されます。</p>
+                </div>
+              </div>
+              <div id="analysis-board-ranks" class="board-ranks" aria-hidden="true"></div>
+            </div>
+
+            <div id="analysis-hand-bottom" class="hand-area hand-area--player">
+              <div id="analysis-hand-black"></div>
+            </div>
+
+            <div class="board-legend">
+              <span class="legend-item"><span class="legend-swatch legend-swatch--to" aria-hidden="true"></span>1手前の移動先</span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch--from" aria-hidden="true"></span>移動前のマス</span>
             </div>
           </div>
 
-          <div id="analysis-hand-black" class="analysis-hand">
-            <div class="analysis-hand-title">先手の持ち駒</div>
+          <div class="analysis-navigation" role="group" aria-label="局面移動">
+            <button
+              type="button"
+              id="goto-first"
+              class="analysis-button"
+              disabled
+            >
+              最初
+            </button>
+
+            <button
+              type="button"
+              id="go-back"
+              class="analysis-button"
+              disabled
+            >
+              ◀ 戻る
+            </button>
+
+            <button
+              type="button"
+              id="go-forward"
+              class="analysis-button"
+              disabled
+            >
+              進む ▶
+            </button>
+
+            <button
+              type="button"
+              id="goto-last"
+              class="analysis-button"
+              disabled
+            >
+              最後
+            </button>
           </div>
 
-        </div>
-
-        <div class="analysis-navigation">
-
-          <button
-            type="button"
-            id="goto-first"
-            class="analysis-button"
-            disabled
+          <div
+            id="analysis-position-status"
+            class="analysis-position-status tabular-nums"
+            aria-live="polite"
           >
-            最初
-          </button>
+            開始局面
+          </div>
+        </section>
 
-          <button
-            type="button"
-            id="go-back"
-            class="analysis-button"
-            disabled
-          >
-            ◀ 戻る
-          </button>
+        <aside class="analysis-sidebar">
+          <section class="analysis-card analysis-engine-card">
+            <h2>AI棋譜解析</h2>
 
-          <button
-            type="button"
-            id="go-forward"
-            class="analysis-button"
-            disabled
-          >
-            進む ▶
-          </button>
+            <p class="analysis-engine-description">
+              読み込んだ棋譜の各局面を、選択中のAIエンジンで探索して評価します。
+            </p>
 
-          <button
-            type="button"
-            id="goto-last"
-            class="analysis-button"
-            disabled
-          >
-            最後
-          </button>
+            <div class="analysis-engine-settings-grid">
+              <label class="analysis-engine-field" for="analysis-engine-select">
+                <span>使用エンジン</span>
+                <select id="analysis-engine-select">
+                  <option value="suishou">水匠</option>
+                  <option value="mini">つようら王11mini</option>
+                  <option value="micro">つようら王11micro</option>
+                </select>
+              </label>
 
+              <label class="analysis-engine-field" for="analysis-think-time">
+                <span>1局面の解析時間</span>
+                <select id="analysis-think-time">
+                  <option value="1" selected>1秒</option>
+                  <option value="3">3秒</option>
+                  <option value="5">5秒</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="analysis-engine-actions">
+              <button
+                type="button"
+                id="start-analysis"
+                class="analysis-button analysis-button--primary"
+                disabled
+              >
+                解析開始
+              </button>
+
+              <button
+                type="button"
+                id="stop-analysis"
+                class="analysis-button"
+                disabled
+              >
+                解析停止
+              </button>
+            </div>
+
+            <div
+              id="analysis-engine-status"
+              class="analysis-notice"
+              role="status"
+              aria-live="polite"
+            >
+              棋譜を読み込むと解析を開始できます。
+            </div>
+          </section>
+
+          <section class="analysis-card analysis-move-card">
+            <div class="analysis-move-header">
+              <h2>指し手一覧</h2>
+              <span id="analysis-move-count" class="analysis-move-count tabular-nums">0手</span>
+            </div>
+
+            <div
+              id="analysis-move-list"
+              class="analysis-move-list"
+            >
+              <div class="analysis-placeholder">
+                棋譜を読み込むと指し手が表示されます。
+              </div>
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      <section class="analysis-card analysis-results-card" aria-labelledby="results-heading">
+        <div class="analysis-results-card-header">
+          <h2 id="results-heading">形勢グラフ・解析結果一覧</h2>
+          <span class="analysis-results-hint">グラフの点や行をクリックするとその局面へ移動します</span>
         </div>
 
         <div
-          id="analysis-position-status"
-          class="analysis-position-status"
-          aria-live="polite"
-        >
-          開始局面
-        </div>
-
-      </section>
-
-      <aside class="analysis-card analysis-move-card">
-        <h2>指し手一覧</h2>
-
-        <div
-          id="analysis-move-list"
-          class="analysis-move-list"
+          id="analysis-progress"
+          class="analysis-progress"
         >
           <div class="analysis-placeholder">
-            棋譜を読み込むと指し手が表示されます。
+            解析を実行すると形勢グラフと各局面の評価値がここに表示されます。
           </div>
         </div>
-      </aside>
-
-    </div>
+      </section>
+    </main>
 
     <footer class="analysis-footer">
-        <section class="analysis-card analysis-engine-card">
-      <h2>AI棋譜解析</h2>
-
-      <p class="analysis-engine-description">
-        読み込んだ棋譜の各局面を、選択中のAIエンジンで順番に解析します。
-      </p>
-
-     <div class="analysis-engine-settings">
-       <label for="analysis-engine-select">
-         使用するエンジン
-       </label>
-
-       <select id="analysis-engine-select">
-        <option value="suishou">水匠</option>
-        <option value="mini">つようら王11mini</option>
-        <option value="micro">つようら王11micro</option>
-      </select>
-    </div>
-
-    <div class="analysis-engine-settings">
-      <label for="analysis-think-time">
-        1局面あたりの解析時間
-      </label>
-
-      <select id="analysis-think-time">
-        <option value="1" selected>1秒</option>
-        <option value="3">3秒</option>
-        <option value="5">5秒</option>
-      </select>
-    </div>
-
-      <div class="analysis-engine-actions">
-        <button
-          type="button"
-          id="start-analysis"
-          class="analysis-button analysis-button--primary"
-          disabled
-        >
-          解析開始
-        </button>
-
-        <button
-          type="button"
-          id="stop-analysis"
-          class="analysis-button"
-          disabled
-        >
-          解析停止
-        </button>
+      <div class="analysis-footer-inner">
+        <span class="analysis-footer-brand">戦型指定型将棋AI</span>
+        <nav class="analysis-footer-links" aria-label="フッターナビゲーション">
+          <a href="./index.html">ホーム</a>
+          <a href="./game.html">AI対局</a>
+          <a href="./analysis.html">棋譜解析</a>
+        </nav>
       </div>
-
-      <div
-        id="analysis-engine-status"
-        class="analysis-notice"
-        role="status"
-        aria-live="polite"
-      >
-        棋譜を読み込むと解析を開始できます。
-      </div>
-
-      <div
-        id="analysis-progress"
-        class="analysis-progress"
-      >
-        解析結果はまだありません。
-      </div>
-    </section>
-      戦型指定型将棋AI
     </footer>
-
-  </main>
+  </div>
 `;
 
 const input = document.querySelector("#kifu-input");
+const inputBody = document.querySelector("#analysis-input-body");
+const toggleInputButton = document.querySelector("#toggle-kifu-input");
 const loadButton = document.querySelector("#load-kifu");
+const sampleButton = document.querySelector("#load-sample-kifu");
 const clearButton = document.querySelector("#clear-kifu");
 
 const notice = document.querySelector("#analysis-notice");
 const meta = document.querySelector("#analysis-record-meta");
 const board = document.querySelector("#analysis-board");
+const boardFiles = document.querySelector("#analysis-board-files");
+const boardRanks = document.querySelector("#analysis-board-ranks");
+const boardEmptyOverlay = document.querySelector("#analysis-board-empty-overlay");
+const flipBoardButton = document.querySelector("#flip-board");
+const handTopContainer = document.querySelector("#analysis-hand-top");
+const handBottomContainer = document.querySelector("#analysis-hand-bottom");
 const moveList = document.querySelector("#analysis-move-list");
-const positionStatus = document.querySelector(
-  "#analysis-position-status"
-);
+const moveCountLabel = document.querySelector("#analysis-move-count");
+const positionStatus = document.querySelector("#analysis-position-status");
 
 const firstButton = document.querySelector("#goto-first");
 const backButton = document.querySelector("#go-back");
@@ -337,6 +443,18 @@ const analysisProgress = document.querySelector("#analysis-progress");
 engineSelect.value = getEngineId();
 
 let pendingDisposePromise = Promise.resolve();
+
+function setKifuInputCollapsed(collapsed) {
+  state.kifuInputCollapsed = Boolean(collapsed);
+  inputBody.hidden = state.kifuInputCollapsed;
+  toggleInputButton.setAttribute(
+    "aria-expanded",
+    String(!state.kifuInputCollapsed)
+  );
+  toggleInputButton.textContent = state.kifuInputCollapsed
+    ? "入力欄を開く"
+    : "入力欄を折りたたむ";
+}
 
 function disposeEngineAt(workerIndex) {
   const existing = enginePool[workerIndex];
@@ -418,19 +536,57 @@ function updateNavigation() {
     !available || currentPly >= totalPly;
 }
 
-function renderHand(color, containerId, label) {
-  const container = document.querySelector(`#${containerId}`);
+function renderBoardCoordinates() {
+  const files = state.boardFlipped
+    ? ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    : ["9", "8", "7", "6", "5", "4", "3", "2", "1"];
 
-  container.replaceChildren();
+  const ranks = state.boardFlipped
+    ? ["九", "八", "七", "六", "五", "四", "三", "二", "一"]
+    : ["一", "二", "三", "四", "五", "六", "七", "八", "九"];
 
-  container.appendChild(
-    element("div", "analysis-hand-title", label)
+  const fileNodes = files.map((file) =>
+    element("span", "board-coord-file", file)
+  );
+  const rankNodes = ranks.map((rank) =>
+    element("span", "board-coord-rank", rank)
   );
 
-  const piecesContainer = element(
-    "div",
-    "analysis-hand-pieces"
-  );
+  boardFiles.replaceChildren(...fileNodes);
+  boardRanks.replaceChildren(...rankNodes);
+}
+
+function renderHand(color, targetContainer, label, { isOpponent }) {
+  const isTurn =
+    Boolean(state.record) && state.record.position.color === color;
+
+  targetContainer.className = `hand-area ${
+    isOpponent ? "hand-area--opponent" : "hand-area--player"
+  }${isTurn ? " is-active-turn" : ""}`;
+
+  const wrapper = element("div");
+  wrapper.id =
+    color === Color.WHITE ? "analysis-hand-white" : "analysis-hand-black";
+
+  const header = element("div", "hand-header");
+  header.appendChild(element("h3", "hand-title", `${label}の持ち駒`));
+  if (isTurn) {
+    header.appendChild(
+      element("span", "hand-turn-indicator", "手番")
+    );
+  }
+  wrapper.appendChild(header);
+
+  const piecesContainer = element("div", "hand-pieces");
+
+  if (!state.record) {
+    piecesContainer.appendChild(
+      element("span", "analysis-hand-empty", "なし")
+    );
+    wrapper.appendChild(piecesContainer);
+    targetContainer.replaceChildren(wrapper);
+    return;
+  }
 
   const hand = state.record.position.hand(color);
   let hasPieces = false;
@@ -442,13 +598,21 @@ function renderHand(color, containerId, label) {
 
     hasPieces = true;
 
-    piecesContainer.appendChild(
-      element(
-        "span",
-        "",
-        `${pieceTypeToStringForBoard(type)} ×${count}`
-      )
+    const item = element("span", "hand-piece-badge");
+    const koma = element(
+      "span",
+      "hand-piece-koma",
+      pieceTypeToStringForBoard(type)
     );
+    item.appendChild(koma);
+
+    if (count > 1) {
+      item.appendChild(
+        element("span", "hand-piece-count tabular-nums", `×${count}`)
+      );
+    }
+
+    piecesContainer.appendChild(item);
   }
 
   if (!hasPieces) {
@@ -457,11 +621,84 @@ function renderHand(color, containerId, label) {
     );
   }
 
-  container.appendChild(piecesContainer);
+  wrapper.appendChild(piecesContainer);
+  targetContainer.replaceChildren(wrapper);
+}
+
+function getCurrentMoveHighlights() {
+  if (!state.record || state.record.current.ply === 0) {
+    return null;
+  }
+
+  const move = state.record.current.move;
+  if (!move || !(move.to instanceof Square)) {
+    return null;
+  }
+
+  const to = { file: move.to.file, rank: move.to.rank };
+  const from =
+    move.from instanceof Square
+      ? { file: move.from.file, rank: move.from.rank }
+      : null;
+
+  return {
+    to,
+    from,
+    isDrop: from === null,
+  };
+}
+
+function renderEmptyBoardGrid() {
+  renderBoardCoordinates();
+  board.classList.toggle("flipped", state.boardFlipped);
+
+  const fragment = document.createDocumentFragment();
+  for (let row = 0; row < 9; row++) {
+    for (let col = 0; col < 9; col++) {
+      const square = element("div", "analysis-square");
+      square.setAttribute("role", "gridcell");
+
+      if (HOSHI_SQUARE_KEYS.has(`${row},${col}`)) {
+        const hoshi = element("span", "board-hoshi");
+        hoshi.setAttribute("aria-hidden", "true");
+        square.appendChild(hoshi);
+      }
+
+      fragment.appendChild(square);
+    }
+  }
+
+  board.replaceChildren(fragment);
+  boardEmptyOverlay.hidden = false;
+
+  const topColor = state.boardFlipped ? Color.BLACK : Color.WHITE;
+  const bottomColor = state.boardFlipped ? Color.WHITE : Color.BLACK;
+  renderHand(
+    topColor,
+    handTopContainer,
+    topColor === Color.BLACK ? "先手" : "後手",
+    { isOpponent: true }
+  );
+  renderHand(
+    bottomColor,
+    handBottomContainer,
+    bottomColor === Color.BLACK ? "先手" : "後手",
+    { isOpponent: false }
+  );
 }
 
 function renderBoard() {
+  if (!state.record) {
+    renderEmptyBoardGrid();
+    return;
+  }
+
+  renderBoardCoordinates();
+  board.classList.toggle("flipped", state.boardFlipped);
+  boardEmptyOverlay.hidden = true;
+
   const position = state.record.position;
+  const highlights = getCurrentMoveHighlights();
   const fragment = document.createDocumentFragment();
 
   for (let row = 0; row < 9; row++) {
@@ -469,44 +706,69 @@ function renderBoard() {
       const file = 9 - col;
       const rank = row + 1;
       const piece = position.board.at(new Square(file, rank));
-      const square = element(
-        "div",
-        "analysis-square"
-      );
+      const square = element("div", "analysis-square");
+
+      const isLastTo =
+        Boolean(highlights) &&
+        highlights.to.file === file &&
+        highlights.to.rank === rank;
+
+      const isLastFrom =
+        Boolean(highlights?.from) &&
+        highlights.from.file === file &&
+        highlights.from.rank === rank;
+
+      if (isLastTo) {
+        square.classList.add("last-move-to");
+        if (highlights.isDrop) {
+          square.classList.add("last-move-drop");
+        }
+      }
+      if (isLastFrom) {
+        square.classList.add("last-move-from");
+      }
 
       square.setAttribute("role", "gridcell");
 
-      square.setAttribute(
-        "aria-label",
-        `${file}筋${rank}段 ${
-          piece
-            ? `${piece.color === Color.BLACK ? "先手" : "後手"}の${pieceTypeToStringForBoard(piece.type)}`
-            : "空き"
-        }`
-      );
-
+      const labelParts = [`${file}筋${rank}段`];
       if (piece) {
-        const pieceElement = element(
-          "span",
-          `analysis-piece${piece.color === Color.WHITE ? " is-white" : ""}`,
-          pieceTypeToStringForBoard(piece.type)
+        labelParts.push(
+          `${piece.color === Color.BLACK ? "先手" : "後手"}の${pieceTypeToStringForBoard(piece.type)}`
         );
+      } else {
+        labelParts.push("空き");
+      }
+      if (isLastTo) {
+        labelParts.push("直前の移動先");
+      } else if (isLastFrom) {
+        labelParts.push("直前の移動元");
+      }
+      square.setAttribute("aria-label", labelParts.join(" "));
 
-        square.appendChild(pieceElement);
+      if (HOSHI_SQUARE_KEYS.has(`${row},${col}`)) {
+        const hoshi = element("span", "board-hoshi");
+        hoshi.setAttribute("aria-hidden", "true");
+        square.appendChild(hoshi);
       }
 
-      if (row === 0 || col === 0) {
-        const coordinate = element(
-          "span",
-          "analysis-coordinate",
-          row === 0 && col === 0
-            ? `${file}/${rank}`
-            : row === 0
-              ? String(file)
-              : String(rank)
-        );
+      if (isLastFrom && !piece) {
+        const fromMarker = element("span", "last-from-marker");
+        fromMarker.setAttribute("aria-hidden", "true");
+        square.appendChild(fromMarker);
+      }
 
-        square.appendChild(coordinate);
+      if (piece) {
+        const pieceWrap = element(
+          "span",
+          `piece-wrap${piece.color === Color.WHITE ? " gote" : ""}`
+        );
+        const pieceElement = element(
+          "span",
+          `piece${PROMOTED_PIECE_TYPES.has(piece.type) ? " is-promoted" : ""}`,
+          pieceTypeToStringForBoard(piece.type)
+        );
+        pieceWrap.appendChild(pieceElement);
+        square.appendChild(pieceWrap);
       }
 
       fragment.appendChild(square);
@@ -515,16 +777,19 @@ function renderBoard() {
 
   board.replaceChildren(fragment);
 
+  const topColor = state.boardFlipped ? Color.BLACK : Color.WHITE;
+  const bottomColor = state.boardFlipped ? Color.WHITE : Color.BLACK;
   renderHand(
-    Color.WHITE,
-    "analysis-hand-white",
-    "後手の持ち駒"
+    topColor,
+    handTopContainer,
+    topColor === Color.BLACK ? "先手" : "後手",
+    { isOpponent: true }
   );
-
   renderHand(
-    Color.BLACK,
-    "analysis-hand-black",
-    "先手の持ち駒"
+    bottomColor,
+    handBottomContainer,
+    bottomColor === Color.BLACK ? "先手" : "後手",
+    { isOpponent: false }
   );
 }
 
@@ -587,6 +852,7 @@ function renderPosition() {
 
 function renderMoveList() {
   const fragment = document.createDocumentFragment();
+  moveCountLabel.textContent = `${state.moveNodes.length}手`;
 
   for (const node of state.moveNodes) {
     const button = element(
@@ -599,13 +865,13 @@ function renderMoveList() {
 
     const number = element(
       "span",
-      "analysis-move-number",
+      "analysis-move-number tabular-nums",
       `${node.ply}.`
     );
 
     const move = element(
       "span",
-      "",
+      "analysis-move-text",
       node.displayText
     );
 
@@ -648,7 +914,7 @@ function renderLoadedRecord() {
     getWhitePlayerName(record.metadata) || "後手";
 
   meta.textContent =
-    `${blackName}　対　${whiteName} ／ 全${record.length}手`;
+    `▲${blackName} 対 △${whiteName} · 全${record.length}手`;
 
   renderBoard();
   renderMoveList();
@@ -707,9 +973,10 @@ function loadKifu() {
       renderAnalysisResults();
 
       renderLoadedRecord();
+      setKifuInputCollapsed(true);
 
       showNotice(
-        `棋譜を読み込みました。全${imported.length}手です。`,
+        `棋譜を読み込みました（全${imported.length}手）。右側の「解析開始」または矢印ボタンで局面を確認できます。`,
         "success"
       );
     } catch (error) {
@@ -724,6 +991,24 @@ function loadKifu() {
     }
   });
 }
+
+// 入力欄折りたたみ・サンプル読込・盤面反転
+toggleInputButton.addEventListener("click", () => {
+  setKifuInputCollapsed(!state.kifuInputCollapsed);
+});
+
+sampleButton.addEventListener("click", () => {
+  if (state.analysisRunning) return;
+  input.value = SAMPLE_KIF_TEXT;
+  loadKifu();
+});
+
+flipBoardButton.addEventListener("click", () => {
+  state.boardFlipped = !state.boardFlipped;
+  flipBoardButton.setAttribute("aria-pressed", String(state.boardFlipped));
+  flipBoardButton.classList.toggle("is-active", state.boardFlipped);
+  renderBoard();
+});
 
 // 前後の移動
 firstButton.addEventListener("click", () => {
@@ -752,6 +1037,41 @@ lastButton.addEventListener("click", () => {
 
   state.record.goto(state.record.length);
   renderPosition();
+});
+
+// キーボードによる局面移動
+document.addEventListener("keydown", (event) => {
+  if (!state.record) return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+  const target = event.target;
+  if (
+    target instanceof HTMLElement &&
+    (target.tagName === "TEXTAREA" ||
+      target.tagName === "INPUT" ||
+      target.tagName === "SELECT" ||
+      target.isContentEditable)
+  ) {
+    return;
+  }
+
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    state.record.goBack();
+    renderPosition();
+  } else if (event.key === "ArrowRight") {
+    event.preventDefault();
+    state.record.goForward();
+    renderPosition();
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    state.record.goto(0);
+    renderPosition();
+  } else if (event.key === "End") {
+    event.preventDefault();
+    state.record.goto(state.record.length);
+    renderPosition();
+  }
 });
 
 // 棋譜読み込み
@@ -800,14 +1120,9 @@ clearButton.addEventListener("click", () => {
   state.analysisCancelled = false;
 
   meta.textContent = "棋譜はまだ読み込まれていません。";
+  moveCountLabel.textContent = "0手";
 
-  board.replaceChildren(
-    element(
-      "div",
-      "analysis-placeholder",
-      "棋譜を読み込むと盤面が表示されます。"
-    )
-  );
+  renderEmptyBoardGrid();
 
   moveList.replaceChildren(
     element(
@@ -817,26 +1132,19 @@ clearButton.addEventListener("click", () => {
     )
   );
 
-  document.querySelector("#analysis-hand-white").replaceChildren(
-    element("div", "analysis-hand-title", "後手の持ち駒")
-  );
-
-  document.querySelector("#analysis-hand-black").replaceChildren(
-    element("div", "analysis-hand-title", "先手の持ち駒")
-  );
-
   positionStatus.textContent = "開始局面";
 
   analysisProgress.replaceChildren(
     element(
       "div",
       "analysis-placeholder",
-      "解析結果はまだありません。"
+      "解析を実行すると形勢グラフと各局面の評価値がここに表示されます。"
     )
   );
 
   startAnalysisButton.disabled = true;
   stopAnalysisButton.disabled = true;
+  setKifuInputCollapsed(false);
 
   updateNavigation();
 
@@ -848,6 +1156,7 @@ clearButton.addEventListener("click", () => {
   showNotice("入力と読み込んだ棋譜をクリアしました。");
 });
 
+renderEmptyBoardGrid();
 updateNavigation();
 
 function normalizeInfoToSentePerspective(info, sentePerspectiveSign) {
@@ -904,7 +1213,6 @@ function formatEvaluation(info) {
 
   return `評価値：${displayValue}cp（${advantage}）`;
 }
-
 
 function getMoveJudgment(result, resultsByPly) {
   if (result.ply === 0) return "—";
@@ -1043,7 +1351,7 @@ function renderAnalysisResults() {
 
     const ply = element(
       "span",
-      "analysis-result-ply",
+      "analysis-result-ply tabular-nums",
       result.ply === 0 ? "開始" : `${result.ply}手目`
     );
 
@@ -1053,10 +1361,17 @@ function renderAnalysisResults() {
       formatPlayedMove(result.move)
     );
 
+    const judgmentText = getMoveJudgment(result, resultsByPly);
     const judgment = element(
       "span",
-      "analysis-result-judgment",
-      getMoveJudgment(result, resultsByPly)
+      `analysis-result-judgment${
+        judgmentText === "悪手"
+          ? " is-blunder"
+          : judgmentText === "疑問手"
+            ? " is-question"
+            : ""
+      }`,
+      judgmentText
     );
 
     const bestMove = element(
@@ -1072,13 +1387,13 @@ function renderAnalysisResults() {
 
     const evaluation = element(
       "span",
-      "analysis-result-evaluation",
+      "analysis-result-evaluation tabular-nums",
       formatEvaluation(result.info).replace(/^評価値：/, "")
     );
 
     const depth = element(
       "span",
-      "analysis-result-depth",
+      "analysis-result-depth tabular-nums",
       result.info?.depth ?? "—"
     );
 
@@ -1109,7 +1424,7 @@ function renderAnalysisResults() {
       element(
         "div",
         "analysis-placeholder",
-        "解析結果はまだありません。"
+        "解析を実行すると形勢グラフと各局面の評価値がここに表示されます。"
       )
     );
   } else {
@@ -1275,6 +1590,7 @@ async function startAnalysis() {
   startAnalysisButton.disabled = true;
   stopAnalysisButton.disabled = false;
   loadButton.disabled = true;
+  sampleButton.disabled = true;
   clearButton.disabled = true;
   thinkTimeSelect.disabled = true;
   engineSelect.disabled = true;
@@ -1296,7 +1612,7 @@ async function startAnalysis() {
 
     if (latestProgressText) {
       analysisProgress.insertBefore(
-        element("div", "", latestProgressText),
+        element("div", "analysis-progress-banner tabular-nums", latestProgressText),
         analysisProgress.firstChild
       );
     }
@@ -1368,7 +1684,13 @@ async function startAnalysis() {
     let totalFailedWorkers = 0;
     let finalSummary = null;
 
-    analysisProgress.textContent = `進捗：0 / ${positions.length} 局面`;
+    analysisProgress.replaceChildren(
+      element(
+        "div",
+        "analysis-progress-banner tabular-nums",
+        `進捗：0 / ${positions.length} 局面`
+      )
+    );
     await pendingDisposePromise;
 
     while (!session.userCancelled) {
@@ -1580,6 +1902,7 @@ async function startAnalysis() {
     startAnalysisButton.disabled = !state.record;
     stopAnalysisButton.disabled = true;
     loadButton.disabled = false;
+    sampleButton.disabled = false;
     clearButton.disabled = false;
     thinkTimeSelect.disabled = false;
     engineSelect.disabled = false;
