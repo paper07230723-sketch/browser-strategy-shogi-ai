@@ -65,7 +65,7 @@ home.innerHTML = `
       </span>
 
       <span class="feature-card__icon" aria-hidden="true">
-        📊
+        📈
       </span>
 
       <span class="feature-card__title" id="analysis-title">
