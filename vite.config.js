@@ -2,8 +2,10 @@
 import { defineConfig } from 'vite';
 import { resolve } from 'node:path';
 
+const repoName = process.env.GITHUB_REPOSITORY?.split('/')[1] || 'browser-strategy-shogi-ai';
+
 export default defineConfig({
-  base: process.env.GITHUB_ACTIONS ? '/browser-strategy-shogi-ai/' : '/',
+  base: process.env.GITHUB_ACTIONS ? `/${repoName}/` : '/',
 
   server: {
     host: '0.0.0.0',
