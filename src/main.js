@@ -702,7 +702,7 @@ function getLastMoveDisplayText() {
 }
 
 function renderMoveInformationHtml() {
-  const plyCount = Math.max(0, record.length - 1);
+  const plyCount = moveHistory.length;
   return `
     <h2 class="panel-heading">対局情報</h2>
     <dl class="info-list">
@@ -715,20 +715,8 @@ function renderMoveInformationHtml() {
         <dd class="tabular-nums">${getLastMoveDisplayText()}</dd>
       </div>
       <div class="info-row">
-        <dt>戦型</dt>
-        <dd>${formatStrategyStatusLabel()}</dd>
-      </div>
-      <div class="info-row">
         <dt>評価値（先手視点・歩=100）</dt>
         <dd class="tabular-nums"><span id="evaluation-value">${evaluationText}</span></dd>
-      </div>
-      <div class="info-row">
-        <dt>AI状態</dt>
-        <dd>${aiStatusText}</dd>
-      </div>
-      <div class="info-row">
-        <dt>エンジン接続</dt>
-        <dd id="engine-status-summary">${engineStatusText}</dd>
       </div>
     </dl>
   `;
@@ -834,6 +822,96 @@ function clearSelection() {
   selectedSquare = null;
   selectedHandPiece = null;
   pendingPromotion = null;
+}
+
+function getSelectedLegalMoveSquares() {
+  const legalTargets = new Set();
+
+  if (
+    !gameStarted ||
+    gamePaused ||
+    pauseRequested ||
+    gameOver ||
+    aiThinking ||
+    pendingPromotion ||
+    record.position.color !== playerColor
+  ) {
+    return legalTargets;
+  }
+
+  const position = record.position;
+  const squares = position.board.squares;
+
+  if (selectedHandPiece) {
+    const dropLetters = {
+      rook: 'R',
+      bishop: 'B',
+      gold: 'G',
+      silver: 'S',
+      knight: 'N',
+      lance: 'L',
+      pawn: 'P',
+    };
+    const letter = dropLetters[selectedHandPiece];
+
+    if (!letter || handFor(playerColor).count(selectedHandPiece) <= 0) {
+      return legalTargets;
+    }
+
+    for (let row = 0; row < 9; row++) {
+      for (let col = 0; col < 9; col++) {
+        if (squares[row * 9 + col]) {
+          continue;
+        }
+
+        const move = position.createMoveByUSI(
+          `${letter}*${squareName(row, col)}`
+        );
+
+        if (move && position.isValidMove(move)) {
+          legalTargets.add(`${row},${col}`);
+        }
+      }
+    }
+
+    return legalTargets;
+  }
+
+  if (selectedSquare) {
+    const movingPiece = getPiece(selectedSquare.row, selectedSquare.col);
+    if (!isCurrentPlayerPiece(movingPiece)) {
+      return legalTargets;
+    }
+
+    const from = squareName(selectedSquare.row, selectedSquare.col);
+
+    for (let toRow = 0; toRow < 9; toRow++) {
+      for (let toCol = 0; toCol < 9; toCol++) {
+        if (toRow === selectedSquare.row && toCol === selectedSquare.col) {
+          continue;
+        }
+
+        const targetPiece = squares[toRow * 9 + toCol];
+        if (targetPiece && targetPiece.color === position.color) {
+          continue;
+        }
+
+        const to = squareName(toRow, toCol);
+        const normalMove = position.createMoveByUSI(from + to);
+        if (normalMove && position.isValidMove(normalMove)) {
+          legalTargets.add(`${toRow},${toCol}`);
+          continue;
+        }
+
+        const promotedMove = position.createMoveByUSI(from + to + '+');
+        if (promotedMove && position.isValidMove(promotedMove)) {
+          legalTargets.add(`${toRow},${toCol}`);
+        }
+      }
+    }
+  }
+
+  return legalTargets;
 }
 
 function finishMove() {
@@ -1295,16 +1373,19 @@ function createBoard() {
 
   const squares = record.position.board.squares;
   const lastMove = getLastMoveCoordinates();
+  const legalMoveSquares = getSelectedLegalMoveSquares();
 
   for (let row = 0; row < 9; row++) {
     for (let col = 0; col < 9; col++) {
       const square = makeElement('button', 'square');
       square.type = 'button';
 
+      const piece = squares[row * 9 + col];
       const isSelected =
         selectedSquare &&
         selectedSquare.row === row &&
         selectedSquare.col === col;
+      const isLegalMove = legalMoveSquares.has(`${row},${col}`);
       const isLastTo =
         lastMove &&
         lastMove.to.row === row &&
@@ -1335,8 +1416,13 @@ function createBoard() {
       if (isLastFrom) {
         square.classList.add('last-move-from');
       }
+      if (isLegalMove) {
+        square.classList.add('legal-move');
+        if (piece) {
+          square.classList.add('legal-capture');
+        }
+      }
 
-      const piece = squares[row * 9 + col];
       const pieceName = piece
         ? (pieceNames[piece.type] ?? pieceTypeToStringForBoard(piece.type))
         : null;
@@ -1346,6 +1432,9 @@ function createBoard() {
         labelParts.push(`${piece.color === 'black' ? '先手' : '後手'}の${pieceName}`);
       } else {
         labelParts.push('空き');
+      }
+      if (isLegalMove) {
+        labelParts.push(piece ? '取れる駒（移動可能）' : '移動可能マス');
       }
       if (isLastTo) {
         labelParts.push('直前の移動先');
@@ -1360,7 +1449,11 @@ function createBoard() {
         square.appendChild(hoshi);
       }
 
-      if (isLastFrom && !piece) {
+      if (isLegalMove && !piece) {
+        const legalMarker = makeElement('span', 'legal-move-marker');
+        legalMarker.setAttribute('aria-hidden', 'true');
+        square.appendChild(legalMarker);
+      } else if (isLastFrom && !piece) {
         const fromMarker = makeElement('span', 'last-from-marker');
         fromMarker.setAttribute('aria-hidden', 'true');
         square.appendChild(fromMarker);
@@ -1675,6 +1768,7 @@ function createApp() {
     <span class="legend-item"><span class="legend-swatch legend-swatch--to" aria-hidden="true"></span>1手前の移動先</span>
     <span class="legend-item"><span class="legend-swatch legend-swatch--from" aria-hidden="true"></span>移動前のマス</span>
     <span class="legend-item"><span class="legend-swatch legend-swatch--selected" aria-hidden="true"></span>選択中</span>
+    <span class="legend-item"><span class="legend-swatch legend-swatch--legal" aria-hidden="true"></span>移動可能マス</span>
   `;
   boardColumn.appendChild(boardLegend);
 
