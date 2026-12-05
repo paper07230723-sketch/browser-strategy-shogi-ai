@@ -167,12 +167,87 @@
     }
   }
 
+  async function writeCustomEvalFiles(customEval) {
+    if (!engineInstance?.FS?.writeFile) {
+      throw new Error('WASMのファイルシステムを利用できません。');
+    }
+
+    try {
+      engineInstance.FS.stat('/evaldata');
+    } catch {
+      engineInstance.FS.mkdir('/evaldata');
+    }
+
+    const nnBytes =
+      customEval.nnBuffer instanceof ArrayBuffer
+        ? new Uint8Array(customEval.nnBuffer)
+        : customEval.nnBuffer instanceof Uint8Array
+          ? customEval.nnBuffer
+          : null;
+
+    if (!nnBytes || nnBytes.length === 0) {
+      throw new Error('取り込まれた nn.bin データが空です。');
+    }
+
+    engineInstance.FS.writeFile('/evaldata/nn.bin', nnBytes);
+    postDiagnostic(
+      `カスタム nn.bin 書き込み完了 (${nnBytes.length.toLocaleString()} bytes)`
+    );
+
+    if (disposed) return;
+
+    const progressUrl = isSameOriginUrl(customEval.progressUrl);
+    const progressResponse = await fetch(progressUrl, { cache: 'default' });
+    if (!progressResponse.ok) {
+      throw new Error(
+        `補助ファイル progress.bin の取得に失敗しました (HTTP ${progressResponse.status})`
+      );
+    }
+
+    const progressBytes = new Uint8Array(await progressResponse.arrayBuffer());
+    if (progressBytes.length === 0) {
+      throw new Error('補助ファイル progress.bin が空です。');
+    }
+
+    if (disposed) return;
+
+    engineInstance.FS.writeFile('/evaldata/progress.bin', progressBytes);
+
+    const fvScale = Number.isFinite(Number(customEval.fvScale))
+      ? Math.round(Number(customEval.fvScale))
+      : 24;
+    const encoder = new TextEncoder();
+
+    engineInstance.FS.writeFile(
+      '/evaldata/eval_options.txt',
+      encoder.encode(`FV_SCALE ${fvScale}\n`)
+    );
+
+    const tagPayload = JSON.stringify(
+      {
+        arch: customEval.architecture || '',
+        name: customEval.label || 'カスタム評価関数',
+      },
+      null,
+      2
+    );
+    engineInstance.FS.writeFile(
+      '/evaldata/tag.json',
+      encoder.encode(tagPayload)
+    );
+
+    postDiagnostic(
+      `補助ファイル自動補完完了 (progress.bin + eval_options.txt [FV_SCALE=${fvScale}])`
+    );
+  }
+
   async function handleInit(payload) {
     const {
       requestId,
       scriptUrl: rawScriptUrl,
       factoryName,
       evalDataBaseUrl,
+      customEval,
       requiresMainScriptUrlOrBlob,
     } = payload;
 
@@ -237,7 +312,10 @@
       throw new Error('エンジンとのUSI通信機能を利用できません。');
     }
 
-    if (evalDataBaseUrl) {
+    if (customEval) {
+      postStage('loading-evaldata', '評価関数と補助ファイルを展開しています。');
+      await writeCustomEvalFiles(customEval);
+    } else if (evalDataBaseUrl) {
       postStage('loading-evaldata', 'エンジンの評価データを読み込んでいます。');
       await loadEvalFiles(evalDataBaseUrl);
     }

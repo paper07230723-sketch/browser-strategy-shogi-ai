@@ -22,6 +22,7 @@ export default defineConfig({
      input: {
       main: resolve(process.cwd(), 'index.html'),
       game: resolve(process.cwd(), 'game.html'),
+      aiMatch: resolve(process.cwd(), 'ai-match.html'),
       analysis: resolve(process.cwd(), 'analysis.html')
      }
     }

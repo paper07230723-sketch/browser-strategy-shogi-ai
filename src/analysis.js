@@ -1,11 +1,20 @@
 import "./analysis.css";
 import {
   AnalysisEngine,
-  ENGINE_CONFIGS,
   clearSharedEngineCaches,
   getEngineId,
   isOutOfMemoryError,
 } from "./analysis-engine.js";
+import {
+  loadAllEngineOptions,
+  resolveEngineMetadata,
+  setStoredEngineId,
+} from "./engine-client.js";
+import { createEvalManagerModal } from "./eval-manager-modal.js";
+import {
+  BUILTIN_MICRO_ID,
+  subscribeEvalStoreChanges,
+} from "./eval-store.js";
 import {
   AnalysisScheduler,
   determineWorkerCount,
@@ -33,9 +42,10 @@ if (!app) {
 
 const MAX_KIF_CHARACTERS = 250_000;
 const MAX_MOVE_COUNT = 3_000;
-const ENGINE_STORAGE_KEY = "browser-strategy-shogi-ai-engine";
 const ANALYSIS_RELOAD_STATE_KEY =
   "browser-strategy-shogi-ai-reload-state-v1";
+const PENDING_ANALYSIS_KIF_KEY =
+  "browser-strategy-shogi-ai-pending-analysis-kif";
 
 const VALID_ANALYSIS_TIMES = ["1", "3", "5"];
 
@@ -118,6 +128,7 @@ app.innerHTML = `
         <nav class="topbar-nav" aria-label="メインナビゲーション">
           <a class="topbar-nav-link" href="./index.html">ホーム</a>
           <a class="topbar-nav-link" href="./game.html">AI対局</a>
+          <a class="topbar-nav-link" href="./ai-match.html">AI対AI対局</a>
           <a class="topbar-nav-link is-active" href="./analysis.html" aria-current="page">棋譜解析</a>
         </nav>
 
@@ -315,11 +326,18 @@ app.innerHTML = `
             <div class="analysis-engine-settings-grid">
               <label class="analysis-engine-field" for="analysis-engine-select">
                 <span>使用エンジン</span>
-                <select id="analysis-engine-select">
-                  <option value="suishou">水匠</option>
-                  <option value="mini">つようら王11mini</option>
-                  <option value="micro">つようら王11micro</option>
-                </select>
+                <div class="analysis-engine-select-row">
+                  <select id="analysis-engine-select">
+                    <option value="micro">つようら王11micro（標準）</option>
+                  </select>
+                  <button
+                    type="button"
+                    id="analysis-open-eval-manager"
+                    class="analysis-manage-button"
+                  >
+                    管理
+                  </button>
+                </div>
               </label>
 
               <label class="analysis-engine-field" for="analysis-think-time">
@@ -403,6 +421,7 @@ app.innerHTML = `
         <nav class="analysis-footer-links" aria-label="フッターナビゲーション">
           <a href="./index.html">ホーム</a>
           <a href="./game.html">AI対局</a>
+          <a href="./ai-match.html">AI対AI対局</a>
           <a href="./analysis.html">棋譜解析</a>
         </nav>
       </div>
@@ -435,12 +454,19 @@ const backButton = document.querySelector("#go-back");
 const forwardButton = document.querySelector("#go-forward");
 const lastButton = document.querySelector("#goto-last");
 const engineSelect = document.querySelector("#analysis-engine-select");
+const manageEvalButton = document.querySelector("#analysis-open-eval-manager");
 const thinkTimeSelect = document.querySelector("#analysis-think-time");
 const startAnalysisButton = document.querySelector("#start-analysis");
 const stopAnalysisButton = document.querySelector("#stop-analysis");
 const engineStatus = document.querySelector("#analysis-engine-status");
 const analysisProgress = document.querySelector("#analysis-progress");
-engineSelect.value = getEngineId();
+let availableEngineOptions = [
+  {
+    id: BUILTIN_MICRO_ID,
+    label: "つようら王11micro（標準）",
+    shortLabel: "つようら王11micro",
+  },
+];
 
 let pendingDisposePromise = Promise.resolve();
 
@@ -1077,24 +1103,66 @@ document.addEventListener("keydown", (event) => {
 // 棋譜読み込み
 loadButton.addEventListener("click", loadKifu);
 
-engineSelect.addEventListener("change", () => {
+function getOptionLabel(engineId) {
+  return (
+    availableEngineOptions.find((o) => o.id === engineId)?.shortLabel ||
+    "つようら王11micro"
+  );
+}
+
+async function refreshAnalysisEngineOptions() {
+  const options = await loadAllEngineOptions();
+  availableEngineOptions = options;
+  const currentSaved = getEngineId();
+
+  const fragment = document.createDocumentFragment();
+  for (const opt of options) {
+    const optionEl = document.createElement("option");
+    optionEl.value = opt.id;
+    optionEl.textContent = opt.label;
+    fragment.appendChild(optionEl);
+  }
+  engineSelect.replaceChildren(fragment);
+
+  const validId = options.some((o) => o.id === currentSaved)
+    ? currentSaved
+    : BUILTIN_MICRO_ID;
+
+  if (validId !== currentSaved) {
+    try {
+      setStoredEngineId(validId);
+    } catch {
+      // ignore
+    }
+    if (!state.analysisRunning) {
+      disposeAllEngines();
+      clearSharedEngineCaches();
+    }
+  }
+
+  engineSelect.value = validId;
+}
+
+function selectAnalysisEngine(nextEngineId) {
   if (state.analysisRunning) {
     engineSelect.value = getEngineId();
     return;
   }
 
   const previousEngineId = getEngineId();
-  const nextEngineId = engineSelect.value;
-
-  if (!Object.hasOwn(ENGINE_CONFIGS, nextEngineId)) {
+  const targetOption = availableEngineOptions.find((o) => o.id === nextEngineId);
+  if (!targetOption) {
     engineSelect.value = previousEngineId;
     return;
   }
 
-  if (nextEngineId === previousEngineId) return;
+  if (nextEngineId === previousEngineId) {
+    engineSelect.value = nextEngineId;
+    return;
+  }
 
   try {
-    localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
+    setStoredEngineId(nextEngineId);
   } catch (error) {
     engineSelect.value = previousEngineId;
     engineStatus.textContent =
@@ -1102,11 +1170,47 @@ engineSelect.addEventListener("change", () => {
     return;
   }
 
+  engineSelect.value = nextEngineId;
   disposeAllEngines();
   clearSharedEngineCaches();
 
   engineStatus.textContent =
-    `使用するエンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。`;
+    `使用するエンジンを「${targetOption.shortLabel || targetOption.label}」に切り替えました。`;
+}
+
+const evalManagerModal = createEvalManagerModal({
+  onChanged: ({ action, item, engineId } = {}) => {
+    void (async () => {
+      await refreshAnalysisEngineOptions();
+      const current = getEngineId();
+      if (
+        (action === "update" && item?.engineId === current) ||
+        (action === "delete" && engineId === current)
+      ) {
+        disposeAllEngines();
+        clearSharedEngineCaches();
+      }
+    })();
+  },
+  onSelectEngine: (engineId) => {
+    void (async () => {
+      await refreshAnalysisEngineOptions();
+      selectAnalysisEngine(engineId);
+    })();
+  },
+});
+
+manageEvalButton.addEventListener("click", () => {
+  if (state.analysisRunning) return;
+  evalManagerModal.open();
+});
+
+subscribeEvalStoreChanges(() => {
+  void refreshAnalysisEngineOptions();
+});
+
+engineSelect.addEventListener("change", () => {
+  selectAnalysisEngine(engineSelect.value);
 });
 
 // 入力のクリア
@@ -1631,8 +1735,11 @@ async function startAnalysis() {
 
   const positions = collectAnalysisPositions();
   const thinkSeconds = Number(thinkTimeSelect.value);
-  const engineId = getEngineId();
-  const engineConfig = ENGINE_CONFIGS[engineId];
+  const engineId = engineSelect.value || getEngineId();
+  const engineConfig = await resolveEngineMetadata(engineId, {
+    fallbackToBuiltin: true,
+  });
+  const effectiveEngineId = engineConfig.id;
 
   const decision = determineWorkerCount({
     threads: engineConfig.threads,
@@ -1642,7 +1749,7 @@ async function startAnalysis() {
   const session = {
     positions,
     thinkSeconds,
-    engineId,
+    engineId: effectiveEngineId,
     decision,
     resultsByPly: new Map(),
     pausedForBackground: false,
@@ -1744,7 +1851,7 @@ async function startAnalysis() {
         positions: remainingPositions,
         workerCount: runDecision.workerCount,
         createWorker: (workerIndex) =>
-          getOrCreateEngine(workerIndex, engineId),
+          getOrCreateEngine(workerIndex, effectiveEngineId),
         analyzePosition: (engine, position, context) =>
           analyzeSinglePosition(engine, position, thinkSeconds, context),
         disposeWorker: (engine, workerIndex) => {
@@ -1883,7 +1990,7 @@ async function startAnalysis() {
       disposeAllEngines();
       clearSharedEngineCaches();
       engineStatus.textContent =
-        "解析エラー：メモリ不足（out of memory）が発生しました。他のタブを閉じるか、軽量な「水匠」へ切り替えてお試しください。";
+        "解析エラー：メモリ不足（out of memory）が発生しました。他のタブを閉じるか、解析画面を開き直してお試しください。";
     } else {
       engineStatus.textContent =
         `解析エラー：${error?.message || String(error)}`;
@@ -1906,6 +2013,7 @@ async function startAnalysis() {
     clearButton.disabled = false;
     thinkTimeSelect.disabled = false;
     engineSelect.disabled = false;
+    manageEvalButton.disabled = false;
   }
 }
 
@@ -2039,4 +2147,20 @@ function restoreAnalysisPageState() {
   }
 }
 
-restoreAnalysisPageState();
+function consumePendingAnalysisKif() {
+  try {
+    const pendingKif = sessionStorage.getItem(PENDING_ANALYSIS_KIF_KEY);
+    if (!pendingKif) return false;
+    sessionStorage.removeItem(PENDING_ANALYSIS_KIF_KEY);
+    input.value = pendingKif;
+    loadKifu();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+void refreshAnalysisEngineOptions();
+if (!consumePendingAnalysisKif()) {
+  restoreAnalysisPageState();
+}

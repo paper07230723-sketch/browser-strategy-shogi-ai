@@ -1,0 +1,499 @@
+@import './style.css';
+
+.ai-match-container {
+  width: min(100% - 32px, 1200px);
+  margin: 0 auto;
+  padding: 20px 0 48px;
+  flex: 1;
+}
+
+.ai-match-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 560px) minmax(320px, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+/* 盤面カラム補助 */
+.ai-board-toolbar {
+  width: min(100%, 548px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ai-board-meta {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.ai-board-flip-btn {
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ai-board-flip-btn:hover {
+  background: var(--bg-subtle);
+}
+
+.hand-piece.is-static {
+  cursor: default;
+}
+
+.hand-piece.is-static:hover {
+  transform: none;
+  background: #f9f3e3;
+  border-color: #d5ba82;
+}
+
+.hand-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hand-engine-badge {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 2px 7px;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-replay-bar {
+  width: min(100%, 548px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+
+.ai-replay-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-nav-btn {
+  min-width: 38px;
+  min-height: 34px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ai-nav-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.ai-nav-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ai-replay-status {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+/* 右カラム：対局操作 & 両AI設定 */
+.ai-control-column {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.ai-primary-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.ai-step-button {
+  min-height: 48px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ai-step-button:hover:not(:disabled) {
+  background: #dfeae1;
+}
+
+.ai-step-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ai-utility-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.ai-btn-secondary {
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ai-btn-secondary:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.ai-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 両側AIのライブステータス */
+.ai-sides-status {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.ai-side-stat-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.ai-side-stat-box.is-active {
+  background: var(--accent-amber-soft);
+  border-color: #e7cb92;
+}
+
+.ai-side-stat-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+.ai-side-stat-name {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 4px;
+}
+
+.ai-side-stat-metrics {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+/* 先手/後手AI設定カード */
+.ai-matchup-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ai-player-config-box {
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: #fbfdfb;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-player-config-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ai-player-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+}
+
+.ai-player-badge.is-gote {
+  background: #eef1f5;
+  color: #3e4c5e;
+}
+
+.ai-field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.ai-field-stack select {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ai-field-stack select:disabled {
+  background: var(--bg-canvas);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.ai-match-extra-options {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.ai-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.ai-checkbox-label input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-primary);
+}
+
+.ai-max-moves-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.ai-max-moves-wrap select {
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+/* 棋譜リスト & KIF出力 */
+.ai-moves-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.ai-moves-header .panel-heading {
+  margin: 0;
+}
+
+.ai-move-list {
+  max-height: 250px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: #fbfcfb;
+}
+
+.ai-move-empty {
+  padding: 18px 14px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.ai-move-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 82px 58px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: none;
+  border-bottom: 1px solid #edf2ee;
+  background: transparent;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.ai-move-row:last-child {
+  border-bottom: none;
+}
+
+.ai-move-row:hover {
+  background: #eef5ef;
+}
+
+.ai-move-row.is-current {
+  background: var(--accent-primary-soft);
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.ai-move-ply {
+  color: var(--text-muted);
+  font-weight: 700;
+}
+
+.ai-move-text {
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ai-move-score {
+  text-align: right;
+  color: var(--text-secondary);
+}
+
+.ai-move-depth {
+  text-align: right;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.ai-kif-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.ai-kif-btn {
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ai-kif-btn--accent {
+  background: var(--accent-primary-soft);
+  border-color: #b7d3be;
+  color: var(--accent-primary);
+}
+
+.ai-kif-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+}
+
+.ai-kif-btn--accent:hover:not(:disabled) {
+  background: #dcebe0;
+}
+
+.ai-kif-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ai-kif-notice {
+  margin: 8px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-primary);
+}
+
+@media (max-width: 960px) {
+  .ai-match-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .ai-control-column {
+    max-width: 560px;
+    width: 100%;
+    margin: 0 auto;
+  }
+}
+
+@media (max-width: 560px) {
+  .ai-matchup-grid,
+  .ai-sides-status,
+  .ai-kif-actions {
+    grid-template-columns: 1fr;
+  }
+
+  .ai-primary-actions {
+    grid-template-columns: 1fr;
+  }
+}

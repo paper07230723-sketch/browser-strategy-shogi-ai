@@ -5,9 +5,17 @@ import {
   getEngineId,
   isOutOfMemoryError,
 } from './engine-client.js';
+import { BUILTIN_MICRO_ID, isCustomEngineId } from './eval-store.js';
 
 const TIMEOUT_MS = 30_000;
 const STOP_TIMEOUT_MS = 10_000;
+
+function normalizeEngineSelection(engineId) {
+  if (Object.hasOwn(ENGINE_CONFIGS, engineId) || isCustomEngineId(engineId)) {
+    return engineId;
+  }
+  return BUILTIN_MICRO_ID;
+}
 
 function cleanupEngineInstance(engine, messageListener, { immediate = false } = {}) {
   if (!engine) return Promise.resolve();
@@ -74,7 +82,8 @@ function parseInfo(line) {
 /** 解析画面専用。importしただけではエンジンを起動しません。 */
 export class AnalysisEngine {
   constructor({ engineId = getEngineId(), onStatus = () => {}, onInfo = () => {} } = {}) {
-    this.engineId = Object.hasOwn(ENGINE_CONFIGS, engineId) ? engineId : 'suishou';
+    this.engineId = normalizeEngineSelection(engineId);
+    this.resolvedConfig = ENGINE_CONFIGS.micro;
     this.onStatus = onStatus;
     this.onInfo = onInfo;
     this.engine = null;
@@ -128,7 +137,6 @@ export class AnalysisEngine {
   }
 
   async initializeInternal() {
-    const config = ENGINE_CONFIGS[this.engineId];
     const abortController = new AbortController();
     this.initAbortController = abortController;
 
@@ -136,6 +144,7 @@ export class AnalysisEngine {
     try {
       createdEngine = await createEngineTransport({
         engineId: this.engineId,
+        fallbackToBuiltin: false,
         timeoutMs: TIMEOUT_MS,
         signal: abortController.signal,
         onStage: (stage, message) => {
@@ -157,6 +166,7 @@ export class AnalysisEngine {
     }
 
     this.engine = createdEngine;
+    this.resolvedConfig = createdEngine.engineConfig || ENGINE_CONFIGS.micro;
 
     this.messageListener = (line) => this.handleMessage(line);
     this.engine.addMessageListener(this.messageListener);
@@ -169,7 +179,7 @@ export class AnalysisEngine {
 
     this.ready = true;
     this.phase = 'idle';
-    this.report('ready', `${config.label}の準備が完了しました。`);
+    this.report('ready', `${this.resolvedConfig.label}の準備が完了しました。`);
   }
 
   handleFatalWorkerError(error) {
@@ -237,16 +247,17 @@ export class AnalysisEngine {
 
     if (this.phase === 'usi' && line === 'usiok') {
       this.phase = 'waiting-ready';
-      const config = ENGINE_CONFIGS[this.engineId];
+      const config = this.resolvedConfig || ENGINE_CONFIGS.micro;
+      const fvScale = Number.isFinite(Number(config.fvScale))
+        ? Math.round(Number(config.fvScale))
+        : 24;
       try {
         this.engine.postMessage('setoption name USI_Hash value 16');
-        this.engine.postMessage(`setoption name Threads value ${config.threads}`);
-        if (config.evalDataPath) {
-          this.engine.postMessage('setoption name EvalDir value evaldata');
-          this.engine.postMessage('setoption name FV_SCALE value 24');
-          this.engine.postMessage('setoption name MinimumThinkingTime value 1');
-          this.engine.postMessage('setoption name RoundUpToFullSecond value false');
-        }
+        this.engine.postMessage(`setoption name Threads value ${config.threads || 4}`);
+        this.engine.postMessage('setoption name EvalDir value evaldata');
+        this.engine.postMessage(`setoption name FV_SCALE value ${fvScale}`);
+        this.engine.postMessage('setoption name MinimumThinkingTime value 1');
+        this.engine.postMessage('setoption name RoundUpToFullSecond value false');
         this.engine.postMessage('isready');
       } catch (error) {
         this.handshake?.reject(error);

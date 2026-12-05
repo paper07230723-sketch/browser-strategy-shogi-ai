@@ -1,27 +1,28 @@
+import {
+  BUILTIN_MICRO_ID,
+  getCustomEvaluation,
+  getCustomEvaluationMeta,
+  isCustomEngineId,
+  listCustomEvaluations,
+} from './eval-store.js';
+import {
+  DEFAULT_FV_SCALE,
+  WASM_RUNTIMES,
+  normalizeFvScale,
+} from './nn-parser.js';
+
 export const ENGINE_CONFIGS = Object.freeze({
-  suishou: {
-    label: '水匠',
-    scriptPath: 'engine/sse42/yaneuraou.js',
-    factoryName: 'YaneuraOu_sse42',
-    evalDataPath: null,
-    threads: 1,
-    requiresMainScriptUrlOrBlob: true,
-  },
-  mini: {
-    label: 'つようら王11mini',
-    scriptPath: 'engine/tsuyouraou-mini/yaneuraou.js',
-    factoryName: 'YaneuraOu_mini',
-    evalDataPath: 'engine/tsuyouraou-mini/evaldata',
-    threads: 4,
-    requiresMainScriptUrlOrBlob: false,
-  },
   micro: {
+    id: BUILTIN_MICRO_ID,
     label: 'つようら王11micro',
     scriptPath: 'engine/tsuyouraou-micro/yaneuraou.js',
     factoryName: 'YaneuraOu_micro',
     evalDataPath: 'engine/tsuyouraou-micro/evaldata',
     threads: 4,
+    fvScale: DEFAULT_FV_SCALE,
     requiresMainScriptUrlOrBlob: false,
+    isCustom: false,
+    runtimeId: 'sfnn-2048',
   },
 });
 
@@ -32,14 +33,111 @@ const EVAL_FILES = ['nn.bin', 'progress.bin', 'eval_options.txt', 'tag.json'];
 
 const sharedScriptLoads = new Map();
 const sharedEvalDataLoads = new Map();
+const sharedProgressLoads = new Map();
 
 export function getEngineId() {
   try {
     const saved = localStorage.getItem(ENGINE_STORAGE_KEY);
-    return Object.hasOwn(ENGINE_CONFIGS, saved) ? saved : 'suishou';
+    if (!saved) return BUILTIN_MICRO_ID;
+    if (Object.hasOwn(ENGINE_CONFIGS, saved) || isCustomEngineId(saved)) {
+      return saved;
+    }
+    return BUILTIN_MICRO_ID;
   } catch {
-    return 'suishou';
+    return BUILTIN_MICRO_ID;
   }
+}
+
+export function setStoredEngineId(engineId) {
+  const normalized =
+    Object.hasOwn(ENGINE_CONFIGS, engineId) || isCustomEngineId(engineId)
+      ? engineId
+      : BUILTIN_MICRO_ID;
+  localStorage.setItem(ENGINE_STORAGE_KEY, normalized);
+  return normalized;
+}
+
+export async function loadAllEngineOptions() {
+  const builtin = [
+    {
+      id: BUILTIN_MICRO_ID,
+      label: 'つようら王11micro（標準）',
+      shortLabel: 'つようら王11micro',
+      isCustom: false,
+      runtimeId: 'sfnn-2048',
+      runtimeLabel: 'SFNN-2048',
+      fvScale: DEFAULT_FV_SCALE,
+      threads: ENGINE_CONFIGS.micro.threads,
+    },
+  ];
+
+  let customMetas = [];
+  try {
+    customMetas = await listCustomEvaluations();
+  } catch (error) {
+    console.warn('IndexedDB からの評価関数一覧取得に失敗しました:', error);
+  }
+
+  const custom = customMetas.map((item) => ({
+    id: item.engineId,
+    label: `${item.name} (${item.runtimeLabel} / FV:${item.fvScale})`,
+    shortLabel: item.name,
+    isCustom: true,
+    runtimeId: item.runtimeId,
+    runtimeLabel: item.runtimeLabel,
+    fvScale: item.fvScale,
+    threads: WASM_RUNTIMES[item.runtimeId]?.threads ?? 4,
+    meta: item,
+  }));
+
+  return [...builtin, ...custom];
+}
+
+export async function resolveEngineMetadata(engineId, { fallbackToBuiltin = true } = {}) {
+  if (!isCustomEngineId(engineId)) {
+    const cfg = ENGINE_CONFIGS[engineId] || ENGINE_CONFIGS.micro;
+    return {
+      ...cfg,
+      id: BUILTIN_MICRO_ID,
+      shortLabel: cfg.label,
+      isCustom: false,
+    };
+  }
+
+  const meta = await getCustomEvaluationMeta(engineId).catch(() => null);
+  if (!meta) {
+    if (fallbackToBuiltin) {
+      return {
+        ...ENGINE_CONFIGS.micro,
+        id: BUILTIN_MICRO_ID,
+        shortLabel: ENGINE_CONFIGS.micro.label,
+        isCustom: false,
+      };
+    }
+    throw new Error('選択された評価関数が IndexedDB に見つかりません。');
+  }
+
+  const runtime = WASM_RUNTIMES[meta.runtimeId];
+  if (!runtime) {
+    throw new Error(`未対応のランタイムです: ${meta.runtimeId}`);
+  }
+
+  return {
+    id: meta.engineId,
+    label: meta.name,
+    shortLabel: meta.name,
+    scriptPath: runtime.scriptPath,
+    factoryName: runtime.factoryName,
+    evalDataPath: null,
+    progressDataPath: runtime.progressDataPath,
+    threads: runtime.threads,
+    fvScale: normalizeFvScale(meta.fvScale, DEFAULT_FV_SCALE),
+    requiresMainScriptUrlOrBlob: Boolean(runtime.requiresMainScriptUrlOrBlob),
+    isCustom: true,
+    runtimeId: runtime.id,
+    architecture: meta.architecture,
+    meta,
+  };
 }
 
 export function isOutOfMemoryError(error) {
@@ -49,6 +147,7 @@ export function isOutOfMemoryError(error) {
 
 export function clearSharedEngineCaches() {
   sharedEvalDataLoads.clear();
+  sharedProgressLoads.clear();
 }
 
 function makeAbortError(message = 'エンジン初期化中に破棄されました。') {
@@ -142,6 +241,32 @@ function loadEvalDataShared(evalDataPath) {
   return fetchPromise;
 }
 
+function loadProgressFileShared(progressUrl) {
+  if (sharedProgressLoads.has(progressUrl)) {
+    return sharedProgressLoads.get(progressUrl);
+  }
+
+  const fetchPromise = (async () => {
+    const response = await fetch(progressUrl, { cache: 'default' });
+    if (!response.ok) {
+      throw new Error(
+        `補助ファイル progress.bin の取得に失敗しました (HTTP ${response.status})`
+      );
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length === 0) {
+      throw new Error('補助ファイル progress.bin が空です。');
+    }
+    return bytes;
+  })().catch((error) => {
+    sharedProgressLoads.delete(progressUrl);
+    throw error;
+  });
+
+  sharedProgressLoads.set(progressUrl, fetchPromise);
+  return fetchPromise;
+}
+
 function terminateRawEngine(rawEngine, listener) {
   if (!rawEngine) return;
 
@@ -175,6 +300,7 @@ async function createWorkerTransport({
   config,
   scriptUrl,
   evalDataBaseUrl,
+  customEvalPayload,
   timeoutMs,
   signal,
   onStage,
@@ -403,14 +529,24 @@ async function createWorkerTransport({
     };
 
     onDiagnostic(`分離Worker起動: ${workerUrl.href}`);
-    worker.postMessage({
-      type: 'init',
-      requestId,
-      scriptUrl,
-      factoryName: config.factoryName,
-      evalDataBaseUrl,
-      requiresMainScriptUrlOrBlob: Boolean(config.requiresMainScriptUrlOrBlob),
-    });
+
+    const transferList = [];
+    if (customEvalPayload?.nnBuffer instanceof ArrayBuffer) {
+      transferList.push(customEvalPayload.nnBuffer);
+    }
+
+    worker.postMessage(
+      {
+        type: 'init',
+        requestId,
+        scriptUrl,
+        factoryName: config.factoryName,
+        evalDataBaseUrl,
+        customEval: customEvalPayload,
+        requiresMainScriptUrlOrBlob: Boolean(config.requiresMainScriptUrlOrBlob),
+      },
+      transferList
+    );
   });
 
   if (signal?.aborted) {
@@ -420,6 +556,7 @@ async function createWorkerTransport({
 
   return {
     isolationMode: 'worker',
+    engineConfig: config,
     get disposed() {
       return terminated;
     },
@@ -448,6 +585,7 @@ async function createWorkerTransport({
 async function createDirectTransport({
   config,
   scriptUrl,
+  customEvalPayload,
   timeoutMs,
   signal,
   onStage,
@@ -518,7 +656,7 @@ async function createDirectTransport({
     throw new Error('エンジンとのUSI通信機能を利用できません。');
   }
 
-  if (config.evalDataPath) {
+  if (customEvalPayload || config.evalDataPath) {
     onStage('loading-evaldata', 'エンジンの評価データを読み込んでいます。');
     if (!createdEngine?.FS?.writeFile) {
       terminateRawEngine(createdEngine, null);
@@ -532,14 +670,41 @@ async function createDirectTransport({
     }
 
     try {
-      const files = await loadEvalDataShared(config.evalDataPath);
-      if (signal?.aborted) {
-        terminateRawEngine(createdEngine, null);
-        throw makeAbortError();
-      }
-      for (const { file, bytes } of files) {
-        createdEngine.FS.writeFile(`/evaldata/${file}`, bytes);
-        onDiagnostic(`評価ファイル読み込み成功: ${file} (${bytes.length} bytes)`);
+      if (customEvalPayload) {
+        const nnBytes = new Uint8Array(customEvalPayload.nnBuffer);
+        const progressBytes = await loadProgressFileShared(
+          customEvalPayload.progressUrl
+        );
+        if (signal?.aborted) {
+          terminateRawEngine(createdEngine, null);
+          throw makeAbortError();
+        }
+        const encoder = new TextEncoder();
+        createdEngine.FS.writeFile('/evaldata/nn.bin', nnBytes);
+        createdEngine.FS.writeFile('/evaldata/progress.bin', progressBytes);
+        createdEngine.FS.writeFile(
+          '/evaldata/eval_options.txt',
+          encoder.encode(`FV_SCALE ${customEvalPayload.fvScale}\n`)
+        );
+        createdEngine.FS.writeFile(
+          '/evaldata/tag.json',
+          encoder.encode(
+            JSON.stringify({
+              arch: customEvalPayload.architecture || '',
+              name: customEvalPayload.label || 'カスタム評価関数',
+            })
+          )
+        );
+      } else {
+        const files = await loadEvalDataShared(config.evalDataPath);
+        if (signal?.aborted) {
+          terminateRawEngine(createdEngine, null);
+          throw makeAbortError();
+        }
+        for (const { file, bytes } of files) {
+          createdEngine.FS.writeFile(`/evaldata/${file}`, bytes);
+          onDiagnostic(`評価ファイル読み込み成功: ${file} (${bytes.length} bytes)`);
+        }
       }
     } catch (error) {
       terminateRawEngine(createdEngine, null);
@@ -554,6 +719,7 @@ async function createDirectTransport({
 
   return {
     isolationMode: 'main-fallback',
+    engineConfig: config,
     get disposed() {
       return terminated;
     },
@@ -597,6 +763,8 @@ async function createDirectTransport({
 
 export async function createEngineTransport({
   engineId = getEngineId(),
+  threadsOverride = null,
+  fallbackToBuiltin = true,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   signal = null,
   onStage = () => {},
@@ -612,10 +780,71 @@ export async function createEngineTransport({
     );
   }
 
-  const normalizedId = Object.hasOwn(ENGINE_CONFIGS, engineId)
-    ? engineId
-    : 'suishou';
-  const config = ENGINE_CONFIGS[normalizedId];
+  let config;
+  let customEvalPayload = null;
+
+  if (isCustomEngineId(engineId)) {
+    const customRecord = await getCustomEvaluation(engineId);
+    if (!customRecord || !customRecord.nnBytes) {
+      if (!fallbackToBuiltin) {
+        throw new Error(
+          '選択されたカスタム評価関数がブラウザに保存されていません。評価関数管理から再登録してください。'
+        );
+      }
+      config = { ...ENGINE_CONFIGS.micro };
+    } else {
+      const runtime = WASM_RUNTIMES[customRecord.runtimeId];
+      if (!runtime) {
+        throw new Error(`未対応のランタイムです: ${customRecord.runtimeId}`);
+      }
+      const progressUrl = new URL(
+        `${import.meta.env.BASE_URL}${runtime.progressDataPath}`,
+        window.location.origin
+      ).href;
+
+      const fvScale = normalizeFvScale(customRecord.fvScale, DEFAULT_FV_SCALE);
+      config = {
+        id: customRecord.engineId,
+        label: customRecord.name,
+        scriptPath: runtime.scriptPath,
+        factoryName: runtime.factoryName,
+        evalDataPath: null,
+        progressDataPath: runtime.progressDataPath,
+        threads:
+          Number.isInteger(threadsOverride) && threadsOverride >= 1
+            ? threadsOverride
+            : runtime.threads,
+        fvScale,
+        requiresMainScriptUrlOrBlob: Boolean(runtime.requiresMainScriptUrlOrBlob),
+        isCustom: true,
+        runtimeId: runtime.id,
+        architecture: customRecord.architecture,
+      };
+
+      // Clone ArrayBuffer so transferring it to Worker never mutates shared references
+      customEvalPayload = {
+        nnBuffer: customRecord.nnBytes.slice(0),
+        progressUrl,
+        fvScale,
+        label: customRecord.name,
+        architecture: customRecord.architecture,
+      };
+    }
+  } else {
+    const baseCfg = ENGINE_CONFIGS[engineId] || ENGINE_CONFIGS.micro;
+    config = {
+      ...baseCfg,
+      threads:
+        Number.isInteger(threadsOverride) && threadsOverride >= 1
+          ? threadsOverride
+          : baseCfg.threads,
+    };
+  }
+
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
+
   const scriptUrl = new URL(
     `${import.meta.env.BASE_URL}${config.scriptPath}`,
     window.location.origin
@@ -629,10 +858,11 @@ export async function createEngineTransport({
 
   try {
     return await createWorkerTransport({
-      engineId: normalizedId,
+      engineId: config.id,
       config,
       scriptUrl,
       evalDataBaseUrl,
+      customEvalPayload,
       timeoutMs,
       signal,
       onStage,
@@ -655,6 +885,7 @@ export async function createEngineTransport({
     return createDirectTransport({
       config,
       scriptUrl,
+      customEvalPayload,
       timeoutMs,
       signal,
       onStage,

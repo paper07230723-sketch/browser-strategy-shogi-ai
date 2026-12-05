@@ -997,6 +997,41 @@ button {
   color: var(--text-secondary);
 }
 
+.control-engine-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 185px;
+}
+
+.control-engine-row select {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.control-manage-button {
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-control);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.control-manage-button:hover:not(:disabled) {
+  background: #dfeae1;
+}
+
+.control-manage-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .control-field select {
   width: 185px;
   min-height: 40px;

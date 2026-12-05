@@ -7,7 +7,14 @@ import {
   createEngineTransport,
   getEngineId,
   isOutOfMemoryError,
+  loadAllEngineOptions,
 } from './engine-client.js';
+import { createEvalManagerModal } from './eval-manager-modal.js';
+import {
+  BUILTIN_MICRO_ID,
+  isCustomEngineId,
+  subscribeEvalStoreChanges,
+} from './eval-store.js';
 import {
   DEFAULT_STRATEGY_ID,
   MIGISHIKEN_CONFIG,
@@ -126,6 +133,14 @@ selectedThinkTime = savedAppSettings.thinkTime;
 const ENGINE_SWITCH_COOLDOWN_MS = 350;
 
 let selectedEngineId = getEngineId();
+let availableEngineOptions = [
+  {
+    id: BUILTIN_MICRO_ID,
+    label: 'つようら王11micro（標準）',
+    shortLabel: 'つようら王11micro',
+    isCustom: false,
+  },
+];
 let selectedStrategyId = savedAppSettings.strategy;
 let gameStarted = false;
 let playerColor = savedAppSettings.playerColor;
@@ -135,7 +150,6 @@ let engineInitToken = 0;
 let engineInitAbortController = null;
 let engineSwitchTimer = null;
 let engineSwitching = false;
-let hasLoadedEngineInPage = false;
 let activeDisposePromise = Promise.resolve();
 let engineReady = false;
 let aiThinking = false;
@@ -272,6 +286,10 @@ function loadPausedGameSession() {
       session?.strategy === undefined ||
       Object.hasOwn(STRATEGY_OPTIONS, session.strategy);
 
+    const validEngineId =
+      Object.hasOwn(ENGINE_CONFIGS, session?.engineId) ||
+      isCustomEngineId(session?.engineId);
+
     if (
       session?.version !== 1 ||
       session.gameStarted !== true ||
@@ -279,7 +297,7 @@ function loadPausedGameSession() {
       !validMoves ||
       !['black', 'white'].includes(session.playerColor) ||
       !VALID_THINK_TIMES.includes(session.thinkTime) ||
-      !Object.hasOwn(ENGINE_CONFIGS, session.engineId) ||
+      !validEngineId ||
       !validStrategy
     ) {
       return null;
@@ -1577,8 +1595,13 @@ function createTopBar() {
   analysisNav.href = './analysis.html';
   analysisNav.addEventListener('click', confirmLeaveDuringGame);
 
+  const aiMatchNav = makeElement('a', 'topbar-nav-link', 'AI対AI対局');
+  aiMatchNav.href = './ai-match.html';
+  aiMatchNav.addEventListener('click', confirmLeaveDuringGame);
+
   nav.appendChild(homeNav);
   nav.appendChild(gameNav);
+  nav.appendChild(aiMatchNav);
   nav.appendChild(analysisNav);
 
   const actionLink = makeElement('a', 'topbar-action', '← ホームに戻る');
@@ -1886,11 +1909,16 @@ function createApp() {
       </label>
       <label class="control-field">
         <span>エンジン</span>
-        <select id="engine-select">
-          <option value="suishou">水匠</option>
-          <option value="mini">つようら王11mini</option>
-          <option value="micro">つようら王11micro</option>
-        </select>
+        <div class="control-engine-row">
+          <select id="engine-select"></select>
+          <button
+            type="button"
+            id="open-eval-manager-btn"
+            class="control-manage-button"
+          >
+            管理
+          </button>
+        </div>
       </label>
       <label class="control-field">
         <span>思考時間</span>
@@ -1907,6 +1935,15 @@ function createApp() {
   `;
 
   const engineSelect = controls.querySelector('#engine-select');
+  for (const opt of availableEngineOptions) {
+    const optionEl = document.createElement('option');
+    optionEl.value = opt.id;
+    optionEl.textContent = opt.label;
+    engineSelect.appendChild(optionEl);
+  }
+  if (!availableEngineOptions.some((o) => o.id === selectedEngineId)) {
+    selectedEngineId = BUILTIN_MICRO_ID;
+  }
   engineSelect.value = selectedEngineId;
   engineSelect.disabled =
     engineSwitching ||
@@ -1916,116 +1953,17 @@ function createApp() {
     ignoreNextBestmove ||
     gameOver;
 
-  engineSelect.addEventListener('change', async () => {
-    if (
-      engineSwitching ||
-      (gameStarted && !gamePaused) ||
-      resumeRequestedAfterInit ||
-      pauseRequested ||
-      ignoreNextBestmove ||
-      gameOver
-    ) {
-      engineSelect.value = selectedEngineId;
-      return;
-    }
+  const manageEvalButton = controls.querySelector('#open-eval-manager-btn');
+  manageEvalButton.disabled =
+    engineSwitching ||
+    (gameStarted && !gamePaused) ||
+    aiThinking;
+  manageEvalButton.addEventListener('click', () => {
+    evalManagerModal.open();
+  });
 
-    const nextEngineId = engineSelect.value;
-    const previousEngineId = selectedEngineId;
-
-    if (!Object.hasOwn(ENGINE_CONFIGS, nextEngineId)) {
-      engineSelect.value = selectedEngineId;
-      return;
-    }
-
-    try {
-      localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
-    } catch (error) {
-      message = 'エンジン設定を保存できませんでした。';
-      engineSelect.value = selectedEngineId;
-      render();
-      return;
-    }
-
-    selectedEngineId = nextEngineId;
-
-    if (gamePaused && !savePausedGameSession()) {
-      selectedEngineId = previousEngineId;
-      engineSelect.value = previousEngineId;
-
-      try {
-        localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
-      } catch (error) {
-        console.error('エンジン設定の復元に失敗しました:', error);
-      }
-
-      message = '中断中の対局状態を保存できませんでした。';
-      render();
-      return;
-    }
-
-    engineSwitching = true;
-    resumeRequestedAfterInit = false;
-    setEvaluationText('—');
-
-    const needsPageReload = hasLoadedEngineInPage || engine !== null;
-    const disposePromise = disposeEngine({ immediate: false });
-    const scheduledToken = engineInitToken;
-
-    engineStage = 'loading';
-    setEngineStatus('AIエンジン：前エンジンを終了しています...');
-    setAIStatus('メモリ解放待ち');
-    render();
-
-    await disposePromise;
-
-    if (scheduledToken !== engineInitToken) {
-      engineSwitching = false;
-      render();
-      return;
-    }
-
-    if (!needsPageReload) {
-      if (gamePaused) {
-        engineSwitching = false;
-        engineStage = 'idle';
-        setEngineStatus(
-          `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え済み（対局再開で起動）`
-        );
-        setAIStatus('対局中断中');
-        message = `エンジンを「${ENGINE_CONFIGS[nextEngineId].label}」に切り替えました。「対局再開」で続行できます。`;
-        render();
-        return;
-      }
-
-      setEngineStatus(
-        `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え中...`
-      );
-      setAIStatus('エンジン切り替え中');
-      render();
-      void startEngineSafely();
-      return;
-    }
-
-    setEngineStatus(
-      `AIエンジン：${ENGINE_CONFIGS[nextEngineId].label}へ切り替え準備中...`
-    );
-    setAIStatus('ページを再構成中');
-    render();
-
-    engineSwitchTimer = window.setTimeout(() => {
-      engineSwitchTimer = null;
-      if (scheduledToken !== engineInitToken) {
-        engineSwitching = false;
-        render();
-        return;
-      }
-
-      try {
-        window.location.reload();
-      } catch {
-        void startEngineSafely();
-      }
-    }, ENGINE_SWITCH_COOLDOWN_MS);
+  engineSelect.addEventListener('change', () => {
+    void switchEngineSelection(engineSelect.value);
   });
 
   const thinkTimeSelect = controls.querySelector('#think-time-select');
@@ -2371,7 +2309,7 @@ function handleEngineRuntimeFailure(error) {
 
   if (isOutOfMemoryError(error)) {
     setEngineStatus(
-      'AIエンジン：メモリ不足（out of memory）のため停止しました。他のタブを閉じるか、軽量な「水匠」をお試しください。'
+      'AIエンジン：メモリ不足（out of memory）のため停止しました。他のタブを閉じるか、標準の「つようら王11micro」をお試しください。'
     );
     setAIStatus('メモリ不足により停止');
   } else {
@@ -2381,6 +2319,159 @@ function handleEngineRuntimeFailure(error) {
 
   render();
 }
+
+function getEngineLabelById(id) {
+  return (
+    availableEngineOptions.find((o) => o.id === id)?.shortLabel ||
+    ENGINE_CONFIGS[id]?.label ||
+    'つようら王11micro'
+  );
+}
+
+async function refreshEngineOptions({ reconnectIfChanged = false } = {}) {
+  const options = await loadAllEngineOptions();
+  availableEngineOptions = options;
+  const stillExists = options.some((o) => o.id === selectedEngineId);
+  if (!stillExists) {
+    selectedEngineId = BUILTIN_MICRO_ID;
+    try {
+      localStorage.setItem(ENGINE_STORAGE_KEY, BUILTIN_MICRO_ID);
+    } catch {
+      // ignore
+    }
+    if (reconnectIfChanged && (!gameStarted || gamePaused)) {
+      await switchEngineSelection(BUILTIN_MICRO_ID, { force: true });
+      return;
+    }
+  }
+  render();
+}
+
+async function switchEngineSelection(nextEngineId, { force = false } = {}) {
+  if (
+    !force &&
+    (engineSwitching ||
+      (gameStarted && !gamePaused) ||
+      resumeRequestedAfterInit ||
+      pauseRequested ||
+      ignoreNextBestmove ||
+      gameOver)
+  ) {
+    render();
+    return;
+  }
+
+  const targetOption = availableEngineOptions.find((o) => o.id === nextEngineId);
+  if (!targetOption) {
+    render();
+    return;
+  }
+
+  const previousEngineId = selectedEngineId;
+  if (!force && nextEngineId === previousEngineId) {
+    return;
+  }
+
+  try {
+    localStorage.setItem(ENGINE_STORAGE_KEY, nextEngineId);
+  } catch {
+    message = 'エンジン設定を保存できませんでした。';
+    render();
+    return;
+  }
+
+  selectedEngineId = nextEngineId;
+
+  if (gamePaused && !savePausedGameSession()) {
+    selectedEngineId = previousEngineId;
+    try {
+      localStorage.setItem(ENGINE_STORAGE_KEY, previousEngineId);
+    } catch {
+      // ignore
+    }
+    message = '中断中の対局状態を保存できませんでした。';
+    render();
+    return;
+  }
+
+  engineSwitching = true;
+  resumeRequestedAfterInit = false;
+  setEvaluationText('—');
+
+  const disposePromise = disposeEngine({ immediate: false });
+  const scheduledToken = engineInitToken;
+
+  engineStage = 'loading';
+  setEngineStatus('AIエンジン：前エンジンを終了しています...');
+  setAIStatus('メモリ解放待ち');
+  render();
+
+  await disposePromise;
+
+  if (scheduledToken !== engineInitToken) {
+    engineSwitching = false;
+    render();
+    return;
+  }
+
+  const nextLabel = targetOption.shortLabel || targetOption.label;
+
+  if (gamePaused) {
+    engineSwitching = false;
+    engineStage = 'idle';
+    setEngineStatus(
+      `AIエンジン：${nextLabel}へ切り替え済み（対局再開で起動）`
+    );
+    setAIStatus('対局中断中');
+    message = `エンジンを「${nextLabel}」に切り替えました。「対局再開」で続行できます。`;
+    render();
+    return;
+  }
+
+  setEngineStatus(`AIエンジン：${nextLabel}へ切り替え中...`);
+  setAIStatus('エンジン切り替え中');
+  render();
+
+  engineSwitchTimer = window.setTimeout(() => {
+    engineSwitchTimer = null;
+    if (scheduledToken !== engineInitToken) {
+      engineSwitching = false;
+      render();
+      return;
+    }
+    void startEngineSafely();
+  }, ENGINE_SWITCH_COOLDOWN_MS);
+}
+
+const evalManagerModal = createEvalManagerModal({
+  onChanged: ({ action, engineId, item } = {}) => {
+    void (async () => {
+      await refreshEngineOptions({ reconnectIfChanged: true });
+      if (
+        action === 'update' &&
+        item?.engineId === selectedEngineId &&
+        (!gameStarted || gamePaused)
+      ) {
+        await switchEngineSelection(selectedEngineId, { force: true });
+      } else if (
+        action === 'delete' &&
+        engineId === selectedEngineId &&
+        (!gameStarted || gamePaused)
+      ) {
+        await switchEngineSelection(BUILTIN_MICRO_ID, { force: true });
+      }
+    })();
+  },
+  onSelectEngine: (engineId) => {
+    if (!gameStarted || gamePaused) {
+      void switchEngineSelection(engineId, { force: true });
+    }
+  },
+});
+
+subscribeEvalStoreChanges(() => {
+  void refreshEngineOptions({ reconnectIfChanged: false });
+});
 
 async function connectEngine() {
   const waitDispose = disposeEngine({ immediate: false });
@@ -2395,14 +2486,12 @@ async function connectEngine() {
       return;
     }
 
-    hasLoadedEngineInPage = true;
-    addDiagnostic('エンジン接続処理開始');
+    addDiagnostic(`エンジン接続処理開始 (${getEngineLabelById(selectedEngineId)})`);
     setEngineStatus('AIエンジン：JavaScript読み込み中...');
-
-    const engineConfig = ENGINE_CONFIGS[selectedEngineId];
 
     const createdEngine = await createEngineTransport({
       engineId: selectedEngineId,
+      fallbackToBuiltin: true,
       timeoutMs: 30000,
       signal: abortController.signal,
       onStage: (stage) => {
@@ -2436,8 +2525,18 @@ async function connectEngine() {
     }
 
     engine = createdEngine;
+    const resolvedConfig = createdEngine.engineConfig || ENGINE_CONFIGS.micro;
+    if (resolvedConfig.id !== selectedEngineId) {
+      selectedEngineId = resolvedConfig.id;
+      try {
+        localStorage.setItem(ENGINE_STORAGE_KEY, selectedEngineId);
+      } catch {
+        // ignore
+      }
+    }
+
     addDiagnostic(
-      `WASM初期化成功（実行方式=${createdEngine.isolationMode}）`
+      `WASM初期化成功（実行方式=${createdEngine.isolationMode}, エンジン=${resolvedConfig.label}, FV_SCALE=${resolvedConfig.fvScale}）`
     );
 
     engineStage = 'usi';
@@ -2494,21 +2593,20 @@ async function connectEngine() {
           'AIエンジン：準備完了を確認中...'
         );
 
+        const fvScale = Number.isFinite(Number(resolvedConfig.fvScale))
+          ? Math.round(Number(resolvedConfig.fvScale))
+          : 24;
+
         engine.postMessage('setoption name USI_Hash value 16');
         engine.postMessage('setoption name MultiPV value 1');
         appliedMultiPv = 1;
-
-        if (engineConfig.evalDataPath) {
-          engine.postMessage('setoption name Threads value 4');
-          engine.postMessage('setoption name EvalDir value evaldata');
-          engine.postMessage('setoption name FV_SCALE value 24');
-          engine.postMessage('setoption name MinimumThinkingTime value 1');
-          engine.postMessage('setoption name RoundUpToFullSecond value false');
-        }
+        engine.postMessage(`setoption name Threads value ${resolvedConfig.threads || 4}`);
+        engine.postMessage('setoption name EvalDir value evaldata');
+        engine.postMessage(`setoption name FV_SCALE value ${fvScale}`);
+        engine.postMessage('setoption name MinimumThinkingTime value 1');
+        engine.postMessage('setoption name RoundUpToFullSecond value false');
 
         engine.postMessage('isready');
-
-      
 
         addDiagnostic('USIコマンド送信: isready');
         return;
@@ -2802,4 +2900,7 @@ window.addEventListener('pagehide', () => {
   disposeEngine({ immediate: true });
 });
 
-void startEngineSafely();
+void (async () => {
+  await refreshEngineOptions({ reconnectIfChanged: false });
+  await startEngineSafely();
+})();
