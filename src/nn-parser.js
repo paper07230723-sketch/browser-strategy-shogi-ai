@@ -16,6 +16,9 @@ export const WASM_RUNTIMES = Object.freeze({
     expectedHash: 0x3c203b32,
     expectedArchitecture:
       'ModelType=SFNNWithoutPsqt;Features=K-A2(Friend)[1791->2048x2],Network=SFNN-2048{LayerStack=8}',
+    // 層スタック1個あたりのバイト数（同梱 nn.bin から実測）と個数
+    layerStackBytes: 18792,
+    layerStackCount: 8,
   },
   'sfnn-4096': {
     id: 'sfnn-4096',
@@ -30,6 +33,9 @@ export const WASM_RUNTIMES = Object.freeze({
     expectedHash: 0x3c203b32,
     expectedArchitecture:
       'ModelType=SFNNWithoutPsqt;Features=K-A2(Friend)[1791->4096x2],Network=SFNN-4096{LayerStack=8}',
+    // 実測値が無いため、層スタックのサイズはファイル内のハッシュ繰り返しから推定する
+    layerStackBytes: null,
+    layerStackCount: 8,
   },
 });
 
@@ -107,6 +113,140 @@ function detectRuntimeFromHeader(version, hash, architecture) {
   }
 
   return { runtime: null, exactMatch: false };
+}
+
+
+const LEB128_MAGIC = 'COMPRESSED_LEB128';
+
+function hasLebMagic(bytes, pos) {
+  if (pos + LEB128_MAGIC.length > bytes.byteLength) return false;
+  for (let i = 0; i < LEB128_MAGIC.length; i++) {
+    if (bytes[pos + i] !== LEB128_MAGIC.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function fmtInt(n) {
+  return Number(n).toLocaleString('en-US');
+}
+
+/**
+ * 構造情報より後ろ（特徴変換部 + 層スタック）を最後まで辿り、
+ * ファイルが途中で切れていないか／余分なデータが無いかを検証する。
+ * 戻り値: { checked, error, warning }
+ */
+function validateNnBinBody(bytes, bodyStart, runtime) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const total = bytes.byteLength;
+  let pos = bodyStart;
+
+  // 特徴変換部ハッシュ (4 bytes)
+  if (pos + 4 > total) {
+    return {
+      checked: true,
+      error: `ファイルが特徴変換部の手前で途切れています（全体 ${fmtInt(total)} バイト）。`,
+    };
+  }
+  pos += 4;
+
+  // 特徴変換部: bias / weights の2ブロック (COMPRESSED_LEB128 + uint32 サイズ + 本体)
+  const blockNames = ['特徴変換部 bias', '特徴変換部 weights'];
+  for (let i = 0; i < blockNames.length; i++) {
+    if (!hasLebMagic(bytes, pos)) {
+      // 未知のレイアウト。誤検出で弾かないよう検証を打ち切る
+      return {
+        checked: false,
+        warning:
+          'nn.bin の内部構造（圧縮ブロック）を確認できなかったため、末尾欠損の検証をスキップしました。',
+      };
+    }
+    if (pos + LEB128_MAGIC.length + 4 > total) {
+      return {
+        checked: true,
+        error: `ファイルが${blockNames[i]}のヘッダ部分で途切れています（全体 ${fmtInt(total)} バイト）。`,
+      };
+    }
+    const size = view.getUint32(pos + LEB128_MAGIC.length, true);
+    const end = pos + LEB128_MAGIC.length + 4 + size;
+    if (end > total) {
+      return {
+        checked: true,
+        error:
+          `ファイルが${blockNames[i]}の途中で途切れています。` +
+          `このブロックの終端まであと ${fmtInt(end - total)} バイト不足しています` +
+          `（全体 ${fmtInt(total)} バイト）。`,
+      };
+    }
+    pos = end;
+  }
+
+  // 層スタック
+  const count = runtime.layerStackCount || 8;
+  const remaining = total - pos;
+  if (remaining < 4) {
+    return {
+      checked: true,
+      error:
+        `ファイルが層スタックの手前で途切れています（全体 ${fmtInt(total)} バイト）。`,
+    };
+  }
+
+  let stackBytes = runtime.layerStackBytes;
+  if (!stackBytes) {
+    // 先頭スタックのハッシュ (4 bytes) が次に現れる位置から1個分のサイズを推定する
+    const h0 = bytes[pos];
+    const h1 = bytes[pos + 1];
+    const h2 = bytes[pos + 2];
+    const h3 = bytes[pos + 3];
+    for (let i = pos + 4; i + 4 <= total; i++) {
+      if (
+        bytes[i] === h0 &&
+        bytes[i + 1] === h1 &&
+        bytes[i + 2] === h2 &&
+        bytes[i + 3] === h3
+      ) {
+        stackBytes = i - pos;
+        break;
+      }
+    }
+    if (!stackBytes) {
+      return {
+        checked: false,
+        warning:
+          '層スタックのサイズを推定できなかったため、末尾欠損の検証をスキップしました。',
+      };
+    }
+  }
+
+  const expectedRemaining = stackBytes * count;
+  if (remaining < expectedRemaining) {
+    const missing = expectedRemaining - remaining;
+    const fullStacks = Math.floor(remaining / stackBytes);
+    const partial = remaining % stackBytes;
+    const where =
+      partial > 0
+        ? `層スタック ${fullStacks + 1}/${count} 個目の途中（${fmtInt(partial)} / ${fmtInt(stackBytes)} バイトまで）`
+        : `層スタック ${fullStacks}/${count} 個目の直後`;
+    return {
+      checked: true,
+      error:
+        `nn.bin が末尾で途切れています。${where}で終わっており、` +
+        `${fmtInt(missing)} バイト不足しています` +
+        `（期待 ${fmtInt(total + missing)} バイト / 実際 ${fmtInt(total)} バイト）。` +
+        '元ファイルのサイズ（バイト数）を確認し、完全なファイルを取り込み直してください。',
+    };
+  }
+
+  if (remaining > expectedRemaining) {
+    return {
+      checked: true,
+      warning:
+        `層スタックの後ろに想定外の ${fmtInt(remaining - expectedRemaining)} バイトのデータがあります。` +
+        '別形式のファイルの可能性があります。',
+    };
+  }
+
+  return { checked: true };
 }
 
 /**
@@ -206,7 +346,26 @@ export function parseNnBinHeader(bufferOrBytes, fileName = '') {
     };
   }
 
+  const body = validateNnBinBody(bytes, 12 + descSize, runtime);
+  if (body.error) {
+    return {
+      supported: false,
+      runtimeId: runtime.id,
+      runtimeLabel: runtime.label,
+      versionHex,
+      hashHex,
+      architecture,
+      fileSize: bytes.byteLength,
+      suggestedName: suggestNameFromFileName(fileName),
+      warnings: [],
+      error: body.error,
+    };
+  }
+
   const warnings = [];
+  if (body.warning) {
+    warnings.push(body.warning);
+  }
   if (!exactMatch && hash !== runtime.expectedHash) {
     warnings.push(
       `NNUEハッシュ (${hashHex}) が標準値 (${formatHex32(runtime.expectedHash)}) と異なります。`
