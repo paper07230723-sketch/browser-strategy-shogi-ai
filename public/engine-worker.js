@@ -285,6 +285,17 @@
 
     const moduleOptions = {
       locateFile: (file) => new URL(file, scriptUrl).href,
+      // エンジンの標準エラー出力（評価関数の読み込み失敗理由など）を診断ログへ転送する
+      printErr: (...args) => {
+        const text = args.map((a) => String(a)).join(' ').trim();
+        if (!text) return;
+        try {
+          console.error(text);
+        } catch {
+          // ignore
+        }
+        postDiagnostic(`エンジンstderr: ${text.slice(0, 300)}`);
+      },
     };
 
     if (requiresMainScriptUrlOrBlob) {
@@ -327,6 +338,11 @@
 
     engineInstance.addMessageListener((line) => {
       if (disposed) return;
+      const text = String(line);
+      // 評価関数の読み込み失敗など、エンジンが出す "info string" を診断ログにも残す
+      if (/^\s*info string/i.test(text)) {
+        postDiagnostic(`エンジン出力: ${text.trim().slice(0, 300)}`);
+      }
       self.postMessage({
         type: 'usi-line',
         line: String(line),
