@@ -1,0 +1,325 @@
+name: Build TuyouraOu WASM (Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: 'Target engine to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - mini
+          - micro
+      pthread_pool_size:
+        description: 'Emscripten PTHREAD_POOL_SIZE (recommended: 6-8 for Threads=4)'
+        required: true
+        default: '5'
+        type: string
+      stack_size_mb:
+        description: 'STACK_SIZE and DEFAULT_PTHREAD_STACK_SIZE in MiB (recommended: 4-8)'
+        required: true
+        default: '4'
+        type: string
+      max_memory_mb:
+        description: 'MAXIMUM_MEMORY in MiB (recommended: 512)'
+        required: true
+        default: '512'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-tsuyouraou-wasm
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: mini
+            edition: YANEURAOU_ENGINE_SFNN_ka2_4096_8_64_progress8
+            export_name: YaneuraOu_mini
+            eval_dir: public/engine/tsuyouraou-mini/evaldata
+            artifact_name: tsuyouraou-mini-wasm
+          - id: micro
+            edition: YANEURAOU_ENGINE_SFNN_ka2_2048_8_64_progress8
+            export_name: YaneuraOu_micro
+            eval_dir: public/engine/tsuyouraou-micro/evaldata
+            artifact_name: tsuyouraou-micro-wasm
+
+    steps:
+      - name: Check target filter
+        id: filter
+        shell: bash
+        run: |
+          if [[ "${{ inputs.engine }}" == "all" || "${{ inputs.engine }}" == "${{ matrix.id }}" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout this repository
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned YaneuraOu source
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: yaneurao/YaneuraOu
+          ref: 32165a8ded29e5fd1bcbd2fa5dbf2eeb6725bd0f
+          path: upstream
+
+      - name: Setup Emscripten
+        if: steps.filter.outputs.run == 'true'
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 6.0.13
+
+      - name: Verify toolchain
+        if: steps.filter.outputs.run == 'true'
+        run: |
+          emcc --version
+          em++ --version
+          node --version
+          python3 --version
+
+      - name: Patch Makefile and thread wakeup for clean release WASM build
+        if: steps.filter.outputs.run == 'true'
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          pool_size = int("${{ inputs.pthread_pool_size }}")
+          stack_mb = int("${{ inputs.stack_size_mb }}")
+          max_mem_mb = int("${{ inputs.max_memory_mb }}")
+
+          if pool_size < 5 or pool_size > 32:
+              raise SystemExit(f"Invalid pthread_pool_size: {pool_size}")
+          if stack_mb < 2 or stack_mb > 64:
+              raise SystemExit(f"Invalid stack_size_mb: {stack_mb}")
+          if max_mem_mb < 128 or max_mem_mb > 4096:
+              raise SystemExit(f"Invalid max_memory_mb: {max_mem_mb}")
+
+          stack_bytes = stack_mb * 1024 * 1024
+          max_mem_bytes = max_mem_mb * 1024 * 1024
+          init_mem_bytes = max(64 * 1024 * 1024, stack_bytes * 2)
+          if init_mem_bytes > max_mem_bytes:
+              raise SystemExit("INITIAL_MEMORY exceeds MAXIMUM_MEMORY")
+
+          def replace_once(filename, old, new):
+              path = Path(filename)
+              text = path.read_text(encoding="utf-8-sig")
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f"{filename}: expected 1 match for {old!r}, got {count}")
+              path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+          # 1. Makefile: keep -O3/-msimd128/-DUSE_SSE42, shrink pool/stack/memory, disable assertions
+          replace_once("Makefile", "\tCPPFLAGS += -O2", "\tCPPFLAGS += -O3")
+          replace_once("Makefile", "\t\tEM_EXPORT_NAME=YaneuraOu", "\t\tEM_EXPORT_NAME=${{ matrix.export_name }}")
+          replace_once(
+              "Makefile",
+              "\t\tEM_INITIAL_MEMORY_SIZE=$(shell if [ $(MATERIAL_LEVEL) -ge 5 ]; then echo 385875968; else echo 138412032; fi)",
+              f"\t\tEM_INITIAL_MEMORY_SIZE={init_mem_bytes}",
+          )
+          replace_once(
+              "Makefile",
+              "\t\tLDFLAGS += -s PTHREAD_POOL_SIZE=32",
+              f"\t\tLDFLAGS += -s PTHREAD_POOL_SIZE={pool_size}",
+          )
+          replace_once(
+              "Makefile",
+              "\t\tLDFLAGS += -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=$(EM_INITIAL_MEMORY_SIZE) -s MAXIMUM_MEMORY=4294967296",
+              f"\t\tLDFLAGS += -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=$(EM_INITIAL_MEMORY_SIZE) -s MAXIMUM_MEMORY={max_mem_bytes}",
+          )
+          replace_once(
+              "Makefile",
+              "\t\tLDFLAGS += -s STACK_SIZE=67108864",
+              f"\t\tLDFLAGS += -s STACK_SIZE={stack_bytes} -s DEFAULT_PTHREAD_STACK_SIZE={stack_bytes} -s ASSERTIONS=0",
+          )
+
+          # 2. Separate worker & completion condition variables without diagnostic fprintf
+          replace_once(
+              "thread.h",
+              "std::condition_variable   cv;",
+              "std::condition_variable   cv;\n\tstd::condition_variable   cvFinished;",
+          )
+          replace_once(
+              "thread.cpp",
+              "void Thread::wait_for_search_finished() {\n\n    std::unique_lock<std::mutex> lk(mutex);\n    cv.wait(lk, [&] { return !searching; });\n}",
+              "void Thread::wait_for_search_finished() {\n\n    std::unique_lock<std::mutex> lk(mutex);\n    cvFinished.wait(lk, [&] { return !searching; });\n}",
+          )
+          replace_once(
+              "thread.cpp",
+              "void Thread::run_custom_job(std::function<void()> f) {\n    {\n        std::unique_lock<std::mutex> lk(mutex);\n        cv.wait(lk, [&] { return !searching; });\n        jobFunc   = std::move(f);\n        searching = true;\n    }\n    cv.notify_one();\n}",
+              "void Thread::run_custom_job(std::function<void()> f) {\n    {\n        std::unique_lock<std::mutex> lk(mutex);\n        cvFinished.wait(lk, [&] { return !searching; });\n        jobFunc   = std::move(f);\n        searching = true;\n    }\n    cv.notify_all();\n}",
+          )
+          replace_once(
+              "thread.cpp",
+              "cv.notify_one();  // Wake up anyone waiting for search finished",
+              "cvFinished.notify_all();  // Wake up anyone waiting for search finished",
+          )
+
+          print("Release WASM configuration applied:", {
+              "export_name": "${{ matrix.export_name }}",
+              "pool_size": pool_size,
+              "init_mem_bytes": init_mem_bytes,
+              "max_mem_bytes": max_mem_bytes,
+              "stack_bytes": stack_bytes,
+          })
+          PY
+
+      - name: Build WASM engine
+        if: steps.filter.outputs.run == 'true'
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          emmake make -j2 normal \
+            YANEURAOU_EDITION=${{ matrix.edition }} \
+            TARGET_CPU=WASM \
+            COMPILER=em++ \
+            PYTHON=python3 \
+            EVAL_EMBEDDING=OFF
+
+          test -s yaneuraou.js
+          test -s yaneuraou.wasm
+
+          mkdir -p "$GITHUB_WORKSPACE/output/evaldata"
+          cp yaneuraou.js "$GITHUB_WORKSPACE/output/"
+          cp yaneuraou.wasm "$GITHUB_WORKSPACE/output/"
+          cp "$GITHUB_WORKSPACE/${{ matrix.eval_dir }}"/* "$GITHUB_WORKSPACE/output/evaldata/"
+
+      - name: Verify USI, eval, Threads=4 NPS, deep search stack, and memory footprint
+        if: steps.filter.outputs.run == 'true'
+        working-directory: output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp yaneuraou.js yaneuraou.cjs
+
+          cat > verify-release.cjs <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { execSync } = require("node:child_process");
+
+          const createEngine = require("./yaneuraou.cjs");
+
+          async function main() {
+            const engine = await createEngine({
+              locateFile: (file) => path.join(__dirname, file),
+            });
+
+            const lines = [];
+            const waiters = [];
+
+            engine.addMessageListener((raw) => {
+              const line = String(raw).trim();
+              if (!line) return;
+              lines.push(line);
+              for (let i = waiters.length - 1; i >= 0; i--) {
+                if (waiters[i].test(line)) {
+                  const w = waiters.splice(i, 1)[0];
+                  clearTimeout(w.timer);
+                  w.resolve(line);
+                }
+              }
+            });
+
+            const waitFor = (test, label, timeoutMs = 60000) => {
+              const hit = lines.find(test);
+              if (hit) return Promise.resolve(hit);
+              return new Promise((resolve, reject) => {
+                const w = {
+                  test,
+                  resolve,
+                  timer: setTimeout(() => {
+                    const idx = waiters.indexOf(w);
+                    if (idx >= 0) waiters.splice(idx, 1);
+                    reject(new Error(`TIMEOUT: ${label}`));
+                  }, timeoutMs),
+                };
+                waiters.push(w);
+              });
+            };
+
+            engine.postMessage("usi");
+            await waitFor((l) => l === "usiok", "usiok");
+
+            engine.FS.mkdir("/evaldata");
+            for (const file of ["nn.bin", "progress.bin", "eval_options.txt", "tag.json"]) {
+              engine.FS.writeFile(
+                `/evaldata/${file}`,
+                fs.readFileSync(path.join(__dirname, "evaldata", file))
+              );
+            }
+
+            engine.postMessage("setoption name USI_Hash value 16");
+            engine.postMessage("setoption name Threads value 4");
+            engine.postMessage("setoption name EvalDir value evaldata");
+            engine.postMessage("setoption name FV_SCALE value 24");
+            engine.postMessage("setoption name MinimumThinkingTime value 1");
+            engine.postMessage("setoption name RoundUpToFullSecond value false");
+            engine.postMessage("isready");
+            await waitFor((l) => l === "readyok", "readyok", 120000);
+
+            engine.postMessage("position startpos");
+            engine.postMessage("e");
+            const evalLine = await waitFor((l) => /^eval\s*=/.test(l), "eval");
+            console.log("EVAL_CHECK:", evalLine);
+
+            lines.length = 0;
+            engine.postMessage("position startpos");
+            engine.postMessage("go movetime 3000");
+            const bestmove1 = await waitFor((l) => /^bestmove\s+\S+/.test(l), "bestmove startpos");
+            const infos1 = lines.filter((l) => l.startsWith("info ") && /\bnps\s+\d+/.test(l));
+            const lastInfo1 = infos1[infos1.length - 1] || "";
+            console.log("STARTPOS_3S:", { bestmove1, lastInfo1 });
+            if (!lastInfo1) throw new Error("Missing search info/nps output");
+
+            lines.length = 0;
+            engine.postMessage("position sfen lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1 moves 7g7f 3c3d 8h2b+ 3a2b");
+            engine.postMessage("go movetime 5000");
+            const bestmove2 = await waitFor((l) => /^bestmove\s+\S+/.test(l), "bestmove tactical 5s");
+            const infos2 = lines.filter((l) => l.startsWith("info "));
+            console.log("TACTICAL_5S:", { bestmove2, lastInfo2: infos2[infos2.length - 1] || "" });
+
+            const rssMiB = Math.round(process.memoryUsage().rss / (1024 * 1024));
+            const threads = execSync(`ps -o nlwp= -p ${process.pid}`).toString().trim();
+            console.log("RESOURCE_USAGE:", { rssMiB, osThreads: Number(threads) });
+
+            engine.postMessage("quit");
+            await new Promise((r) => setTimeout(r, 100));
+            process.exit(0);
+          }
+
+          main().catch((err) => {
+            console.error("VERIFY_FAILED:", err);
+            process.exit(1);
+          });
+          NODE
+
+          timeout 240s node verify-release.cjs
+          rm -f yaneuraou.cjs verify-release.cjs
+
+      - name: Upload built WASM artifacts
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            output/yaneuraou.js
+            output/yaneuraou.wasm
+          if-no-files-found: error
+          retention-days: 14

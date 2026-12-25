@@ -1,0 +1,1312 @@
+name: Verify TuyouraOu 11 micro WASM
+
+on:
+  push:
+    branches:
+      - automation/tsuyouraou-micro-wasm-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tuyouraou-micro-wasm
+  cancel-in-progress: true
+
+jobs:      
+  build-micro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned YaneuraOu source
+        uses: actions/checkout@v4
+        with:
+          repository: yaneurao/YaneuraOu
+          ref: 32165a8ded29e5fd1bcbd2fa5dbf2eeb6725bd0f
+          path: upstream
+
+      - name: Install archive utility
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+
+      - name: Setup Emscripten
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 6.0.13
+
+      - name: Verify toolchain
+        run: |
+          emcc --version
+          em++ --version
+          node --version
+          python3 --version
+      - name: Diagnostic - condition_variable wake test
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/cv-smoke.cpp" <<'CPP'
+          #include <condition_variable>
+          #include <cstdio>
+          #include <mutex>
+          #include <thread>
+
+          int main() {
+              std::mutex mutex;
+              std::condition_variable cv;
+              std::condition_variable enteredCv;
+              bool entered = false;
+              bool ready = false;
+
+              std::thread worker([&]() {
+                  std::unique_lock<std::mutex> lock(mutex);
+                  entered = true;
+                  enteredCv.notify_one();
+
+                  std::fprintf(stderr, "CV_TEST_WORKER_WAITING\n");
+                  std::fflush(stderr);
+
+                  cv.wait(lock, [&]() { return ready; });
+
+                  std::fprintf(stderr, "CV_TEST_WORKER_WOKE\n");
+                  std::fflush(stderr);
+              });
+
+              {
+                  std::unique_lock<std::mutex> lock(mutex);
+                  enteredCv.wait(lock, [&]() { return entered; });
+                  ready = true;
+              }
+
+              cv.notify_one();
+              worker.join();
+
+              std::fprintf(stderr, "CV_TEST_OK\n");
+              return 0;
+          }
+          CPP
+
+          em++ "$RUNNER_TEMP/cv-smoke.cpp" \
+            -O2 \
+            -pthread \
+            -sPTHREAD_POOL_SIZE=1 \
+            -sPTHREAD_POOL_SIZE_STRICT=1 \
+            -sEXIT_RUNTIME=1 \
+            -o "$RUNNER_TEMP/cv-smoke.js"
+
+          echo "CV_TEST_BUILD_OK"
+          timeout 20s node "$RUNNER_TEMP/cv-smoke.js"
+      - name: Diagnostic - condition_variable thread reuse stress
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/cv-reuse-stress.cpp" <<'CPP'
+          #include <condition_variable>
+          #include <cstdio>
+          #include <mutex>
+          #include <thread>
+
+          int main() {
+              for (int i = 0; i < 64; ++i) {
+                  std::mutex mutex;
+                  std::condition_variable cv;
+                  std::condition_variable enteredCv;
+                  bool entered = false;
+                  bool ready = false;
+
+                  std::thread worker([&]() {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      entered = true;
+                      enteredCv.notify_one();
+                      cv.wait(lock, [&]() { return ready; });
+                  });
+
+                  {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      enteredCv.wait(lock, [&]() { return entered; });
+                      ready = true;
+                  }
+
+                  cv.notify_one();
+                  worker.join();
+
+                  if ((i + 1) % 8 == 0) {
+                      std::fprintf(stderr, "CV_REUSE_PROGRESS %d\n", i + 1);
+                      std::fflush(stderr);
+                  }
+              }
+
+              std::fprintf(stderr, "CV_REUSE_STRESS_OK\n");
+              return 0;
+          }
+          CPP
+
+          em++ "$RUNNER_TEMP/cv-reuse-stress.cpp" \
+            -O2 \
+            -pthread \
+            -sPTHREAD_POOL_SIZE=1 \
+            -sPTHREAD_POOL_SIZE_STRICT=1 \
+            -sEXIT_RUNTIME=1 \
+            -o "$RUNNER_TEMP/cv-reuse-stress.js"
+
+          echo "CV_REUSE_BUILD_OK"
+          timeout 30s node "$RUNNER_TEMP/cv-reuse-stress.js"
+      - name: Diagnostic - persistent job queue
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/cv-job-queue.cpp" <<'CPP'
+          #include <condition_variable>
+          #include <cstdio>
+          #include <mutex>
+          #include <thread>
+
+          int main() {
+              std::mutex mutex;
+              std::condition_variable cv;
+              std::condition_variable readyCv;
+              bool workerReady = false;
+              bool searching = false;
+              bool exitWorker = false;
+              int queuedJob = 0;
+              int completedJob = 0;
+
+              std::thread worker([&]() {
+                  while (true) {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      searching = false;
+
+                      if (!workerReady) {
+                          workerReady = true;
+                          readyCv.notify_one();
+                      }
+
+                      cv.notify_one();
+                      cv.wait(lock, [&]() { return searching; });
+
+                      if (exitWorker)
+                          return;
+
+                      const int job = queuedJob;
+                      lock.unlock();
+
+                      {
+                          std::lock_guard<std::mutex> doneLock(mutex);
+                          completedJob = job;
+                      }
+                  }
+              });
+
+              {
+                  std::unique_lock<std::mutex> lock(mutex);
+                  readyCv.wait(lock, [&]() { return workerReady; });
+              }
+
+              for (int i = 1; i <= 128; ++i) {
+                  {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      cv.wait(lock, [&]() { return !searching; });
+                      queuedJob = i;
+                      searching = true;
+                  }
+
+                  cv.notify_one();
+
+                  {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      cv.wait(lock, [&]() {
+                          return !searching && completedJob >= i;
+                      });
+                  }
+
+                  if (i % 16 == 0) {
+                      std::fprintf(stderr, "CV_QUEUE_PROGRESS %d\n", i);
+                      std::fflush(stderr);
+                  }
+              }
+
+              {
+                  std::unique_lock<std::mutex> lock(mutex);
+                  cv.wait(lock, [&]() {
+                      return !searching && completedJob == 128;
+                  });
+                  exitWorker = true;
+                  searching = true;
+              }
+
+              cv.notify_one();
+              worker.join();
+
+              std::fprintf(stderr, "CV_QUEUE_STRESS_OK\n");
+              return 0;
+          }
+          CPP
+
+          em++ "$RUNNER_TEMP/cv-job-queue.cpp" \
+            -O2 \
+            -pthread \
+            -sPTHREAD_POOL_SIZE=1 \
+            -sPTHREAD_POOL_SIZE_STRICT=1 \
+            -sEXIT_RUNTIME=1 \
+            -o "$RUNNER_TEMP/cv-job-queue.js"
+
+          echo "CV_QUEUE_BUILD_OK"
+          timeout 30s node "$RUNNER_TEMP/cv-job-queue.js"
+      - name: Diagnostic - emulated thread job lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/thread-lifecycle.cpp" <<'CPP'
+          #include <atomic>
+          #include <chrono>
+          #include <condition_variable>
+          #include <cstdio>
+          #include <functional>
+          #include <mutex>
+          #include <thread>
+          #include <utility>
+
+          class ThreadLike {
+          public:
+              ThreadLike() : worker(&ThreadLike::idle_loop, this) {}
+
+              ~ThreadLike() {
+                  {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      cvFinished.wait(lock, [this]() {
+                          return !searching;
+                      });
+                      exit = true;
+                      searching = true;
+                  }
+                  cv.notify_one();
+                  worker.join();
+              }
+
+              void run_job(std::function<void()> job) {
+                  {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      cvFinished.wait(lock, [this]() {
+                          return !searching;
+                      });
+                      jobFunc = std::move(job);
+                      searching = true;
+                  }
+                  cv.notify_one();
+              }
+
+              void wait_finished() {
+                  std::unique_lock<std::mutex> lock(mutex);
+                  cvFinished.wait(lock, [this]() {
+                      return !searching;
+                  });
+              }
+
+          private:
+              void idle_loop() {
+                  while (true) {
+                      std::unique_lock<std::mutex> lock(mutex);
+                      searching = false;
+                      cvFinished.notify_all();
+
+                      while (!searching) {
+                          cv.wait_for(
+                              lock, std::chrono::milliseconds(100)
+                          );
+                      }
+
+                      if (exit)
+                          return;
+
+                      std::function<void()> job = std::move(jobFunc);
+                      jobFunc = nullptr;
+                      lock.unlock();
+
+                      if (job)
+                          job();
+                  }
+              }
+
+              std::mutex mutex;
+              std::condition_variable cv;
+              std::condition_variable cvFinished;
+              std::function<void()> jobFunc;
+              bool exit = false;
+              bool searching = true;
+              std::thread worker;
+          };
+
+          int main() {
+              for (int cycle = 1; cycle <= 32; ++cycle) {
+                  ThreadLike thread;
+                  std::atomic<int> completed{0};
+
+                  for (int job = 1; job <= 4; ++job) {
+                      thread.run_job([&completed, job]() {
+                          completed.store(job);
+                      });
+
+                      thread.wait_finished();
+
+                      if (completed.load() != job) {
+                          std::fprintf(
+                              stderr,
+                              "THREAD_LIFECYCLE_FAILED cycle=%d job=%d\n",
+                              cycle, job
+                          );
+                          return 1;
+                      }
+                  }
+
+                  if (cycle % 8 == 0) {
+                      std::fprintf(
+                          stderr, "THREAD_LIFECYCLE_PROGRESS %d\n", cycle
+                      );
+                      std::fflush(stderr);
+                  }
+              }
+
+              std::fprintf(stderr, "THREAD_LIFECYCLE_STRESS_OK\n");
+              return 0;
+          }
+          CPP
+
+          em++ "$RUNNER_TEMP/thread-lifecycle.cpp" \
+            -O2 \
+            -pthread \
+            -sPTHREAD_POOL_SIZE=1 \
+            -sPTHREAD_POOL_SIZE_STRICT=1 \
+            -sEXIT_RUNTIME=1 \
+            -o "$RUNNER_TEMP/thread-lifecycle.js"
+
+          echo "THREAD_LIFECYCLE_BUILD_OK"
+          timeout 30s node "$RUNNER_TEMP/thread-lifecycle.js"
+      - name: Download and verify micro evaluation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          archive="$RUNNER_TEMP/tuyouraou-micro.7z"
+          extract_dir="$RUNNER_TEMP/micro-eval"
+
+          curl --fail --location --retry 3 \
+            "https://github.com/paper07230723-sketch/browser-strategy-shogi-ai/releases/download/eval-check-2026-10-22/TuyouraOu11micro-SFNN_ka2_2048_8_64_progress8-epoch0010-20261001.2.7z" \
+            --output "$archive"
+
+          echo "d1326e9a620c30d40ae553259dd0b6828d2f4e9fca3b6ab9440566579ab0e8c2  $archive" \
+            | sha256sum --check -
+
+          mkdir -p "$extract_dir"
+          7z x "$archive" "-o$extract_dir" -y
+
+          nn_path="$(find "$extract_dir" -type f -name nn.bin -print -quit)"
+          test -n "$nn_path"
+
+          eval_dir="$(dirname "$nn_path")"
+          for file in nn.bin progress.bin eval_options.txt tag.json; do
+            test -f "$eval_dir/$file"
+          done
+
+          mkdir -p "$GITHUB_WORKSPACE/output/evaldata"
+          cp "$eval_dir"/nn.bin \
+             "$eval_dir"/progress.bin \
+             "$eval_dir"/eval_options.txt \
+             "$eval_dir"/tag.json \
+             "$GITHUB_WORKSPACE/output/evaldata/"
+             
+      - name: Add temporary WASM search diagnostics
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(filename, old, new):
+              path = Path(filename)
+              source = path.read_text(encoding="utf-8-sig")
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"ERROR: {filename}: expected 1 match, got {count}"
+                  )
+              path.write_text(
+                  source.replace(old, new, 1),
+                  encoding="utf-8"
+              )
+
+          replace_once(
+              "thread.cpp",
+              "Search::LimitsType limits) {\n\n    main_thread()->wait_for_search_finished();",
+              "Search::LimitsType limits) {\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG start_thinking_enter\" << sync_endl;\n#endif\n\n    main_thread()->wait_for_search_finished();"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "    for (auto&& th : threads)\n        th->wait_for_search_finished();\n\n    main_thread()->start_searching();",
+              "    for (auto&& th : threads)\n        th->wait_for_search_finished();\n\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG setup_jobs_finished\" << sync_endl;\n    sync_cout << \"WASM_DIAG scheduling_main_search\" << sync_endl;\n#endif\n    main_thread()->start_searching();\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG main_search_scheduled\" << sync_endl;\n#endif"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "        if (job)\n            job();",
+              "        if (job) {\n#if defined(__EMSCRIPTEN__)\n            sync_cout << \"WASM_DIAG idle_job_begin idx=\" << idx << sync_endl;\n#endif\n            job();\n#if defined(__EMSCRIPTEN__)\n            sync_cout << \"WASM_DIAG idle_job_end idx=\" << idx << sync_endl;\n#endif\n        }"
+          )
+
+          search_file = "engine/yaneuraou-engine/yaneuraou-search.cpp"
+
+          replace_once(
+              search_file,
+              "void Search::YaneuraOuWorker::start_searching() {\n\n#if defined(USE_SFNN)",
+              "void Search::YaneuraOuWorker::start_searching() {\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG worker_start_searching\" << sync_endl;\n#endif\n\n#if defined(USE_SFNN)"
+          )
+
+          replace_once(
+              search_file,
+              "    uciPvSent = iterative_deepening();  // main thread start searching",
+              "#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG iterative_deepening_enter\" << sync_endl;\n#endif\n    uciPvSent = iterative_deepening();  // main thread start searching\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG iterative_deepening_return\" << sync_endl;\n#endif"
+          )
+          replace_once(
+              "thread.cpp",
+              "void Thread::start_searching() {\n    assert(worker != nullptr);\n    run_custom_job([this]() { worker->start_searching(); });\n}",
+              "void Thread::start_searching() {\n    assert(worker != nullptr);\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG start_searching_request idx=\" << idx << sync_endl;\n#endif\n    run_custom_job([this]() { worker->start_searching(); });\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG start_searching_queued idx=\" << idx << sync_endl;\n#endif\n}"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "        cv.wait(lk, [&] { return searching; });\n\n        if (exit)\n            return;",
+              "#if defined(__EMSCRIPTEN__)\n        sync_cout << \"WASM_DIAG idle_wait_begin idx=\" << idx << sync_endl;\n#endif\n        cv.wait(lk, [&] { return searching; });\n#if defined(__EMSCRIPTEN__)\n        sync_cout << \"WASM_DIAG idle_wait_return idx=\" << idx << \" searching=\" << searching << \" exit=\" << exit << sync_endl;\n#endif\n\n        if (exit)\n            return;"
+          )
+          replace_once(
+              "thread.cpp",
+              "void Thread::run_custom_job(std::function<void()> f) {\n    {\n        std::unique_lock<std::mutex> lk(mutex);\n        cv.wait(lk, [&] { return !searching; });\n        jobFunc   = std::move(f);\n        searching = true;\n    }\n    cv.notify_one();\n}",
+              "void Thread::run_custom_job(std::function<void()> f) {\n    {\n        std::unique_lock<std::mutex> lk(mutex);\n        cv.wait(lk, [&] { return !searching; });\n        jobFunc   = std::move(f);\n        searching = true;\n    }\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG notify_before idx=\" << idx << sync_endl;\n#endif\n    cv.notify_one();\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG notify_after idx=\" << idx << sync_endl;\n#endif\n}"
+          )
+          replace_once(
+              "thread.cpp",
+              "#include <cmath>     // std::abs",
+              "#include <cmath>     // std::abs\n#include <cstdio>"
+          )
+
+          replace_once(
+              search_file,
+              "#include <sstream>",
+              "#include <cstdio>\n#include <sstream>"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "        cv.wait(lk, [&] { return searching; });\n#if defined(__EMSCRIPTEN__)\n        sync_cout << \"WASM_DIAG idle_wait_return idx=\" << idx << \" searching=\" << searching << \" exit=\" << exit << sync_endl;\n#endif",
+              "        cv.wait(lk, [&] { return searching; });\n#if defined(__EMSCRIPTEN__)\n        std::fprintf(stderr, \"WASM_DIAG_STDERR wait_return idx=%zu searching=%d exit=%d\\n\", idx, int(searching), int(exit));\n        std::fflush(stderr);\n        sync_cout << \"WASM_DIAG idle_wait_return idx=\" << idx << \" searching=\" << searching << \" exit=\" << exit << sync_endl;\n#endif"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "#if defined(__EMSCRIPTEN__)\n            sync_cout << \"WASM_DIAG idle_job_begin idx=\" << idx << sync_endl;\n#endif",
+              "#if defined(__EMSCRIPTEN__)\n            std::fprintf(stderr, \"WASM_DIAG_STDERR idle_job_begin idx=%zu\\n\", idx);\n            std::fflush(stderr);\n            sync_cout << \"WASM_DIAG idle_job_begin idx=\" << idx << sync_endl;\n#endif"
+          )
+
+          replace_once(
+              search_file,
+              "#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG worker_start_searching\" << sync_endl;\n#endif",
+              "#if defined(__EMSCRIPTEN__)\n    std::fprintf(stderr, \"WASM_DIAG_STDERR worker_start_searching\\n\");\n    std::fflush(stderr);\n    sync_cout << \"WASM_DIAG worker_start_searching\" << sync_endl;\n#endif"
+          )
+          replace_once(
+              "thread.cpp",
+              "    cv.notify_one();\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG notify_after idx=\" << idx << sync_endl;\n#endif",
+              "    cv.notify_one();\n#if defined(__EMSCRIPTEN__)\n    std::fprintf(stderr, \"WASM_DIAG_STDERR notify_one idx=%zu\\n\", idx);\n    std::fflush(stderr);\n    sync_cout << \"WASM_DIAG notify_after idx=\" << idx << sync_endl;\n#endif"
+          )
+          
+          print("WASM_SEARCH_DIAGNOSTICS_PATCHED")
+          
+          replace_once(
+              "thread.cpp",
+              "        sync_cout << \"WASM_DIAG idle_wait_begin idx=\" << idx << sync_endl;",
+              "        std::fprintf(stderr, \"WASM_DIAG_STDERR idle_wait_begin this=%p idx=%zu\\n\", static_cast<void*>(this), idx);\n        std::fflush(stderr);\n        sync_cout << \"WASM_DIAG idle_wait_begin idx=\" << idx << sync_endl;"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "std::fprintf(stderr, \"WASM_DIAG_STDERR wait_return idx=%zu searching=%d exit=%d\\n\", idx, int(searching), int(exit));",
+              "std::fprintf(stderr, \"WASM_DIAG_STDERR wait_return this=%p idx=%zu searching=%d exit=%d\\n\", static_cast<void*>(this), idx, int(searching), int(exit));"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "std::fprintf(stderr, \"WASM_DIAG_STDERR notify_one idx=%zu\\n\", idx);",
+              "std::fprintf(stderr, \"WASM_DIAG_STDERR notify_one this=%p idx=%zu\\n\", static_cast<void*>(this), idx);"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "std::fprintf(stderr, \"WASM_DIAG_STDERR idle_job_begin idx=%zu\\n\", idx);",
+              "std::fprintf(stderr, \"WASM_DIAG_STDERR idle_job_begin this=%p idx=%zu\\n\", static_cast<void*>(this), idx);"
+          )
+
+          replace_once(
+              "thread.cpp",
+              "    sync_cout << \"WASM_DIAG start_searching_request idx=\" << idx << sync_endl;",
+              "    std::fprintf(stderr, \"WASM_DIAG_STDERR start_searching_request this=%p idx=%zu\\n\", static_cast<void*>(this), idx);\n    std::fflush(stderr);\n    sync_cout << \"WASM_DIAG start_searching_request idx=\" << idx << sync_endl;"
+          )
+          replace_once(
+              "thread.cpp",
+              "void Thread::start_searching() {\n    assert(worker != nullptr);\n#if defined(__EMSCRIPTEN__)\n    std::fprintf(stderr, \"WASM_DIAG_STDERR start_searching_request this=%p idx=%zu\\n\", static_cast<void*>(this), idx);\n    std::fflush(stderr);\n    sync_cout << \"WASM_DIAG start_searching_request idx=\" << idx << sync_endl;\n#endif\n    run_custom_job([this]() { worker->start_searching(); });\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG start_searching_queued idx=\" << idx << sync_endl;\n#endif\n}",
+              "void Thread::start_searching() {\n    assert(worker != nullptr);\n#if defined(__EMSCRIPTEN__)\n    std::fprintf(stderr, \"WASM_DIAG_STDERR start_searching_request this=%p idx=%zu exit=%d\\n\", static_cast<void*>(this), idx, int(exit));\n    std::fflush(stderr);\n    sync_cout << \"WASM_DIAG start_searching_request idx=\" << idx << sync_endl;\n    if (idx == 0 && !exit) {\n        sync_cout << \"WASM_DIAG direct_main_search_enter\" << sync_endl;\n        worker->start_searching();\n        sync_cout << \"WASM_DIAG direct_main_search_return\" << sync_endl;\n        return;\n    }\n#endif\n    run_custom_job([this]() { worker->start_searching(); });\n#if defined(__EMSCRIPTEN__)\n    sync_cout << \"WASM_DIAG start_searching_queued idx=\" << idx << sync_endl;\n#endif\n}"
+          )
+          replace_once(
+              "thread.cpp",
+              "    if (idx == 0 && !exit) {\n        sync_cout << \"WASM_DIAG direct_main_search_enter\" << sync_endl;\n        worker->start_searching();\n        sync_cout << \"WASM_DIAG direct_main_search_return\" << sync_endl;\n        return;\n    }\n",
+              ""
+          )
+          replace_once(
+              "thread.cpp",
+              r'''void Thread::wait_for_search_finished() {
+
+              std::unique_lock<std::mutex> lk(mutex);
+              cv.wait(lk, [&] { return !searching; });
+          }''',
+              r'''void Thread::wait_for_search_finished() {
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR wait_finished_enter this=%p idx=%zu\n", static_cast<void*>(this), idx);
+              std::fflush(stderr);
+          #endif
+              std::unique_lock<std::mutex> lk(mutex);
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR wait_finished_before_cv this=%p idx=%zu searching=%d\n", static_cast<void*>(this), idx, int(searching));
+              std::fflush(stderr);
+          #endif
+              cv.wait(lk, [&] { return !searching; });
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR wait_finished_return this=%p idx=%zu searching=%d\n", static_cast<void*>(this), idx, int(searching));
+              std::fflush(stderr);
+          #endif
+          }'''
+          )
+
+          replace_once(
+              "thread.cpp",
+              r'''void Thread::run_custom_job(std::function<void()> f) {
+              {
+                  std::unique_lock<std::mutex> lk(mutex);
+                  cv.wait(lk, [&] { return !searching; });
+                  jobFunc   = std::move(f);
+                  searching = true;
+              }
+          #if defined(__EMSCRIPTEN__)
+              sync_cout << "WASM_DIAG notify_before idx=" << idx << sync_endl;
+          #endif
+              cv.notify_one();
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR notify_one this=%p idx=%zu\n", static_cast<void*>(this), idx);
+              std::fflush(stderr);
+              sync_cout << "WASM_DIAG notify_after idx=" << idx << sync_endl;
+          #endif
+          }''',
+              r'''void Thread::run_custom_job(std::function<void()> f) {
+              {
+                  std::unique_lock<std::mutex> lk(mutex);
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR run_custom_job_wait_begin this=%p idx=%zu searching=%d\n", static_cast<void*>(this), idx, int(searching));
+                  std::fflush(stderr);
+          #endif
+                  cv.wait(lk, [&] { return !searching; });
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR run_custom_job_wait_return this=%p idx=%zu searching=%d\n", static_cast<void*>(this), idx, int(searching));
+                  std::fflush(stderr);
+          #endif
+                  jobFunc   = std::move(f);
+                  searching = true;
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR run_custom_job_queued this=%p idx=%zu searching=%d job=%d\n", static_cast<void*>(this), idx, int(searching), int(bool(jobFunc)));
+                  std::fflush(stderr);
+          #endif
+              }
+          #if defined(__EMSCRIPTEN__)
+              sync_cout << "WASM_DIAG notify_before idx=" << idx << sync_endl;
+          #endif
+              cv.notify_one();
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR notify_one this=%p idx=%zu\n", static_cast<void*>(this), idx);
+              std::fflush(stderr);
+              sync_cout << "WASM_DIAG notify_after idx=" << idx << sync_endl;
+          #endif
+          }'''
+          )
+          
+          replace_once(
+              "thread.cpp",
+              r'''void Thread::start_searching() {
+              assert(worker != nullptr);
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR start_searching_request this=%p idx=%zu exit=%d\n", static_cast<void*>(this), idx, int(exit));
+              std::fflush(stderr);
+              sync_cout << "WASM_DIAG start_searching_request idx=" << idx << sync_endl;
+          #endif
+              run_custom_job([this]() { worker->start_searching(); });
+          #if defined(__EMSCRIPTEN__)
+              sync_cout << "WASM_DIAG start_searching_queued idx=" << idx << sync_endl;
+          #endif
+          }''',
+              r'''void Thread::start_searching() {
+              assert(worker != nullptr);
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR start_searching_request this=%p idx=%zu exit=%d\n", static_cast<void*>(this), idx, int(exit));
+              std::fflush(stderr);
+              sync_cout << "WASM_DIAG start_searching_request idx=" << idx << sync_endl;
+          #endif
+              run_custom_job([this]() { worker->start_searching(); });
+          #if defined(__EMSCRIPTEN__)
+              if (idx == 0 && !exit) {
+                  std::fprintf(stderr, "WASM_DIAG_STDERR main_search_probe_notify_all this=%p idx=%zu\n", static_cast<void*>(this), idx);
+                  std::fflush(stderr);
+                  cv.notify_all();
+              }
+              sync_cout << "WASM_DIAG start_searching_queued idx=" << idx << sync_endl;
+          #endif
+          }'''
+          )
+          replace_once(
+              "thread.cpp",
+              "        if (exit)\n            return;\n\n        std::function<void()> job = std::move(jobFunc);\n        jobFunc                   = nullptr;\n\n        lk.unlock();\n\n        if (job) {",
+              "        if (exit)\n            return;\n#if defined(__EMSCRIPTEN__)\n        std::fprintf(stderr, \"WASM_DIAG_STDERR idle_after_exit_check this=%p idx=%zu exit=%d searching=%d queued_job=%d\\n\", static_cast<void*>(this), idx, int(exit), int(searching), int(bool(jobFunc)));\n        std::fflush(stderr);\n#endif\n\n        std::function<void()> job = std::move(jobFunc);\n        jobFunc                   = nullptr;\n#if defined(__EMSCRIPTEN__)\n        std::fprintf(stderr, \"WASM_DIAG_STDERR idle_after_job_move this=%p idx=%zu job=%d remaining_job=%d\\n\", static_cast<void*>(this), idx, int(bool(job)), int(bool(jobFunc)));\n        std::fflush(stderr);\n#endif\n\n        lk.unlock();\n#if defined(__EMSCRIPTEN__)\n        std::fprintf(stderr, \"WASM_DIAG_STDERR idle_before_job_if this=%p idx=%zu job=%d\\n\", static_cast<void*>(this), idx, int(bool(job)));\n        std::fflush(stderr);\n#endif\n\n        if (job) {"
+          )
+          replace_once(
+              "thread.cpp",
+              r'''#if defined(__EMSCRIPTEN__)
+              if (idx == 0 && !exit) {
+                  std::fprintf(stderr, "WASM_DIAG_STDERR main_search_probe_notify_all this=%p idx=%zu\n", static_cast<void*>(this), idx);
+                  std::fflush(stderr);
+                  cv.notify_all();
+              }
+              sync_cout << "WASM_DIAG start_searching_queued idx=" << idx << sync_endl;
+          #endif''',
+              r'''#if defined(__EMSCRIPTEN__)
+              sync_cout << "WASM_DIAG start_searching_queued idx=" << idx << sync_endl;
+          #endif'''
+          )
+
+          replace_once(
+              "thread.cpp",
+              r'''#if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR wait_return this=%p idx=%zu searching=%d exit=%d\n", static_cast<void*>(this), idx, int(searching), int(exit));
+                  std::fflush(stderr);
+                  sync_cout << "WASM_DIAG idle_wait_return idx=" << idx << " searching=" << searching << " exit=" << exit << sync_endl;
+          #endif
+
+                  if (exit)
+                      return;
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR idle_after_exit_check this=%p idx=%zu exit=%d searching=%d queued_job=%d\n", static_cast<void*>(this), idx, int(exit), int(searching), int(bool(jobFunc)));
+                  std::fflush(stderr);
+          #endif''',
+              r'''#if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR wait_return this=%p idx=%zu searching=%d exit=%d\n", static_cast<void*>(this), idx, int(searching), int(exit));
+                  std::fflush(stderr);
+                  std::fprintf(stderr, "WASM_DIAG_STDERR idle_before_exit_if this=%p idx=%zu exit=%d searching=%d\n", static_cast<void*>(this), idx, int(exit), int(searching));
+                  std::fflush(stderr);
+                  sync_cout << "WASM_DIAG idle_wait_return idx=" << idx << " searching=" << searching << " exit=" << exit << sync_endl;
+          #endif
+
+                  if (exit) {
+          #if defined(__EMSCRIPTEN__)
+                      std::fprintf(stderr, "WASM_DIAG_STDERR idle_exit_branch_taken this=%p idx=%zu\n", static_cast<void*>(this), idx);
+                      std::fflush(stderr);
+          #endif
+                      return;
+                  }
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(stderr, "WASM_DIAG_STDERR idle_after_exit_check this=%p idx=%zu exit=%d searching=%d queued_job=%d\n", static_cast<void*>(this), idx, int(exit), int(searching), int(bool(jobFunc)));
+                  std::fflush(stderr);
+          #endif'''
+          )
+          replace_once(
+              "thread.cpp",
+              "run_custom_job([this]() { worker->start_searching(); });",
+              r'''run_custom_job([this]() {
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR search_job_lambda_before idx=%zu\n", idx);
+              std::fflush(stderr);
+          #endif
+              worker->start_searching();
+          #if defined(__EMSCRIPTEN__)
+              std::fprintf(stderr, "WASM_DIAG_STDERR search_job_lambda_after idx=%zu\n", idx);
+              std::fflush(stderr);
+          #endif
+          });'''
+          )
+          PY
+      - name: Diagnostic - separate worker and completion condition variables
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_in_function(filename, signature, old, new):
+              path = Path(filename)
+              source = path.read_text(encoding="utf-8")
+              start = source.find(signature)
+              if start < 0:
+                  raise SystemExit(f"ERROR: missing function: {signature}")
+
+              end = source.find("\n}", start)
+              if end < 0:
+                  raise SystemExit(f"ERROR: no function end: {signature}")
+              end += 2
+
+              function_text = source[start:end]
+              count = function_text.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"ERROR: {signature}: expected 1 match, got {count}"
+                  )
+
+              function_text = function_text.replace(old, new, 1)
+              path.write_text(
+                  source[:start] + function_text + source[end:],
+                  encoding="utf-8"
+              )
+
+          header = Path("thread.h")
+          source = header.read_text(encoding="utf-8-sig")
+          old = "std::condition_variable   cv;"
+          if source.count(old) != 1:
+              raise SystemExit("ERROR: expected one cv member in thread.h")
+
+          source = source.replace(
+              old,
+              old + "\n    std::condition_variable cvFinished;",
+              1
+          )
+          header.write_text(source, encoding="utf-8")
+
+          replace_in_function(
+              "thread.cpp",
+              "void Thread::wait_for_search_finished()",
+              "cv.wait(lk, [&] { return !searching; });",
+              "cvFinished.wait(lk, [&] { return !searching; });"
+          )
+
+          replace_in_function(
+              "thread.cpp",
+              "void Thread::run_custom_job(std::function<void()> f)",
+              "cv.wait(lk, [&] { return !searching; });",
+              "cvFinished.wait(lk, [&] { return !searching; });"
+          )
+
+          replace_in_function(
+              "thread.cpp",
+              "void Thread::idle_loop()",
+              "cv.notify_one();  // Wake up anyone waiting for search finished",
+              "cvFinished.notify_all();  // Wake completion waiters"
+          )
+
+          replace_in_function(
+              "thread.cpp",
+              "void Thread::run_custom_job(std::function<void()> f)",
+              "cv.notify_one();",
+              "cv.notify_all();"
+          )
+
+          print("THREAD_CV_SPLIT_NOTIFY_ALL_PATCHED")
+          PY
+          
+      - name: Diagnostic - remove idle loop trace output
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("thread.cpp")
+          source = path.read_text(encoding="utf-8")
+
+          markers = [
+              "WASM_DIAG idle_wait_begin idx=",
+              "WASM_DIAG idle_wait_return idx=",
+              "WASM_DIAG idle_job_begin idx=",
+              "WASM_DIAG idle_job_end idx=",
+          ]
+
+          lines = source.splitlines(keepends=True)
+
+          for marker in markers:
+              matches = [
+                  line for line in lines
+                  if marker in line
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"ERROR: expected one trace line for {marker}, "
+                      f"got {len(matches)}"
+                  )
+              lines = [
+                  line for line in lines
+                  if marker not in line
+              ]
+
+          path.write_text("".join(lines), encoding="utf-8")
+          print("IDLE_LOOP_TRACE_OUTPUT_REMOVED")
+          PY
+      - name: Diagnostic - poll idle loop predicate
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("thread.cpp")
+          source = path.read_text(encoding="utf-8")
+
+          include = "#include <algorithm> // std::count"
+          if source.count(include) != 1:
+              raise SystemExit("ERROR: could not locate standard include block")
+          if "#include <chrono>" not in source:
+              source = source.replace(
+                  include,
+                  include + "\n#include <chrono>",
+                  1,
+              )
+
+          old = "        cv.wait(lk, [&] { return searching; });"
+          if source.count(old) != 1:
+              raise SystemExit(
+                  f"ERROR: expected one idle-loop wait, got {source.count(old)}"
+              )
+
+          new = """        while (!searching) {
+              const auto status = cv.wait_for(lk, std::chrono::milliseconds(100));
+              if (status == std::cv_status::timeout) {
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(
+                      stderr,
+                      "WASM_DIAG idle_poll_timeout idx=%zu searching=%d exit=%d queued_job=%d\\n",
+                      idx, int(searching), int(exit), int(bool(jobFunc))
+                  );
+                  std::fflush(stderr);
+          #endif
+              }
+          }"""
+
+          source = source.replace(old, new, 1)
+          path.write_text(source, encoding="utf-8")
+          print("IDLE_LOOP_POLL_DIAGNOSTIC_PATCHED")
+          PY
+      - name: Diagnostic - log idle thread wake state
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("thread.cpp")
+          source = path.read_text(encoding="utf-8")
+
+          def replace_once(old, new):
+              global source
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f"ERROR: expected one match, got {count}: {old}"
+                  )
+              source = source.replace(old, new, 1)
+
+          replace_once(
+              "        cvFinished.notify_all();  // Wake completion waiters",
+              """        cvFinished.notify_all();  // Wake completion waiters
+          #if defined(__EMSCRIPTEN__)
+                  std::fprintf(
+                      stderr,
+                      "WASM_DIAG idle_iteration_top this=%p idx=%zu exit=%d queued_job=%d\\n",
+                      static_cast<void*>(this), idx, int(exit), int(bool(jobFunc))
+                  );
+                  std::fflush(stderr);
+          #endif"""
+          )
+
+          replace_once(
+              "        while (!searching) {",
+              "        unsigned int diagPollCount = 0;" + chr(10) + "        while (!searching) {"
+          )
+
+          replace_once(
+              "const auto status = cv.wait_for(lk, std::chrono::milliseconds(100));",
+              """const auto status = cv.wait_for(lk, std::chrono::milliseconds(100));
+                  ++diagPollCount;
+          #if defined(__EMSCRIPTEN__)
+                  if (searching ||
+                      (status != std::cv_status::timeout && diagPollCount <= 8) ||
+                      diagPollCount % 10 == 0) {
+                      std::fprintf(
+                          stderr,
+                          "WASM_DIAG idle_poll_return this=%p idx=%zu count=%u status=%d searching=%d exit=%d queued_job=%d\\n",
+                          static_cast<void*>(this), idx, diagPollCount,
+                          int(status), int(searching), int(exit), int(bool(jobFunc))
+                      );
+                      std::fflush(stderr);
+                  }
+          #endif"""
+          )
+
+          path.write_text(source, encoding="utf-8")
+          print("IDLE_THREAD_WAKE_DIAGNOSTICS_PATCHED")
+          PY
+      - name: Diagnostic - log before timed wait
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("thread.cpp")
+          source = path.read_text(encoding="utf-8")
+
+          old = "const auto status = cv.wait_for(lk, std::chrono::milliseconds(100));"
+          if source.count(old) != 1:
+              raise SystemExit(
+                  f"ERROR: expected one timed wait, got {source.count(old)}"
+              )
+
+          new = """#if defined(__EMSCRIPTEN__)
+                  if (diagPollCount == 0) {
+                      std::fprintf(
+                          stderr,
+                          "WASM_DIAG idle_poll_enter this=%p idx=%zu searching=%d exit=%d queued_job=%d\\n",
+                          static_cast<void*>(this), idx, int(searching),
+                          int(exit), int(bool(jobFunc))
+                      );
+                      std::fflush(stderr);
+                  }
+          #endif
+          const auto status = cv.wait_for(lk, std::chrono::milliseconds(100));"""
+
+          source = source.replace(old, new, 1)
+          path.write_text(source, encoding="utf-8")
+          print("IDLE_POLL_ENTRY_DIAGNOSTIC_PATCHED")
+          PY
+      - name: Build micro WASM engine
+        working-directory: upstream/source
+        shell: bash
+        run: |
+          set -euo pipefail
+                    echo "=== FINAL Thread::start_searching ==="
+          sed -n '/void Thread::start_searching()/,+28p' thread.cpp
+
+          echo "=== FINAL Thread::run_custom_job ==="
+          sed -n '/void Thread::run_custom_job(/,+22p' thread.cpp
+
+          echo "=== FINAL Thread::idle_loop ==="
+          sed -n '/void Thread::idle_loop()/,+55p' thread.cpp
+          echo "=== FINAL Thread::start_searching ==="
+          sed -n '/void Thread::start_searching()/,+28p' thread.cpp
+
+          echo "=== FINAL Thread::run_custom_job ==="
+          sed -n '/void Thread::run_custom_job(/,+22p' thread.cpp
+
+          echo "=== FINAL Thread::idle_loop ==="
+          sed -n '/void Thread::idle_loop()/,+55p' thread.cpp
+          emmake make -j2 normal \
+            YANEURAOU_EDITION=YANEURAOU_ENGINE_SFNN_ka2_2048_8_64_progress8 \
+            TARGET_CPU=WASM \
+            COMPILER=em++ \
+            PYTHON=python3 \
+            EVAL_EMBEDDING=OFF
+
+          test -f yaneuraou.js
+          test -f yaneuraou.wasm
+
+          cp yaneuraou.js "$GITHUB_WORKSPACE/output/"
+          cp yaneuraou.wasm "$GITHUB_WORKSPACE/output/"
+
+      - name: Show output files
+        run: |
+          find output -maxdepth 2 -type f -printf '%p %s bytes\n'
+          test -s output/yaneuraou.js
+          test -s output/yaneuraou.wasm
+          test -s output/evaldata/nn.bin
+
+      - name: Upload WASM build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuyouraou-11micro-wasm
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Smoke-test USI in Node.js
+        working-directory: output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp yaneuraou.js yaneuraou.cjs
+
+          cat > smoke-test.cjs <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const lines = [];
+          const waiters = [];
+
+          function recordLine(value) {
+          const line = String(value).trim();
+          if (!line) return;
+
+          lines.push(line);
+
+          for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i].test(line)) {
+          const waiter = waiters.splice(i, 1)[0];
+          clearTimeout(waiter.timer);
+          waiter.resolve(line);
+              }
+            }
+          }
+
+          function waitFor(test, name, timeoutMs) {
+          const existing = lines.find(test);
+          if (existing) return Promise.resolve(existing);
+
+          return new Promise((resolve, reject) => {
+          const waiter = {
+                test,
+                resolve,
+                timer: setTimeout(() => {
+                  const i = waiters.indexOf(waiter);
+                  if (i >= 0) waiters.splice(i, 1);
+                  reject(new Error("TIMEOUT: " + name));
+                }, timeoutMs)
+              };
+
+              waiters.push(waiter);
+            });
+          }
+
+          // Emscripten の Node.js 標準出力を直接捕捉する。
+          const originalWriteSync = fs.writeSync.bind(fs);
+          let stdoutCaptureBuffer = "";
+
+          fs.writeSync = function (fd, data, ...args) {
+            const result = originalWriteSync(fd, data, ...args);
+
+            if (fd === 1 && typeof data === "string") {
+              stdoutCaptureBuffer += data;
+
+              let newlineIndex;
+              while (
+                (newlineIndex = stdoutCaptureBuffer.indexOf("\n")) !== -1
+              ) {
+                const line = stdoutCaptureBuffer.slice(0, newlineIndex).trim();
+                stdoutCaptureBuffer = stdoutCaptureBuffer.slice(newlineIndex + 1);
+
+                if (line) {
+                  recordLine(line);
+                }
+              }
+            }
+
+            return result;
+          };
+
+          const createEngine = require("./yaneuraou.cjs");
+
+          async function main() {
+            const engine = await createEngine({
+              locateFile: file => path.join(__dirname, file)
+            });
+
+            if (
+              !engine.FS ||
+              !engine.postMessage ||
+              !engine.addMessageListener
+            ) {
+              throw new Error("Required WASM runtime APIs are missing");
+            }
+
+            // 通常のメッセージ受信も併用する。
+            // USI コマンドが WASM エンジンに届くかを記録する。
+            const originalConsoleLog = console.log.bind(console);
+            const originalCcall = engine.ccall.bind(engine);
+
+            engine.ccall = function (
+              identifier,
+              returnType,
+              argTypes,
+              args
+            ) {
+              const isUsiCommand = identifier === "usi_command";
+              const command = args && args[0];
+              const startedAt = Date.now();
+
+              if (isUsiCommand) {
+                originalWriteSync(
+                  1,
+                  `[USI_CCALL_BEGIN] ${String(command)}\n`
+                );
+              }
+
+              try {
+                const result = originalCcall(
+                  identifier,
+                  returnType,
+                  argTypes,
+                  args
+                );
+
+                if (isUsiCommand) {
+                  originalWriteSync(
+                    1,
+                    `[USI_CCALL_END] ${String(command)} => ${String(result)} (${Date.now() - startedAt}ms)\n`
+                  );
+                }
+
+                return result;
+              } catch (error) {
+                if (isUsiCommand) {
+                  originalWriteSync(
+                    1,
+                    `[USI_CCALL_THROW] ${String(command)} => ${String(error)}\n`
+                  );
+                }
+
+                throw error;
+              }
+            };
+            engine.addMessageListener(line => {
+              const text = String(line).trim();
+              originalConsoleLog("ENGINE:", text);
+              recordLine(text);
+            });
+
+            console.log("POSTRUN_TYPE", typeof engine.postRun);
+
+            if (typeof engine.postRun !== "function") {
+              throw new Error("Expected postRun callback to be a function");
+            }
+
+            console.log("POSTRUN_RECOVERY: invoking function");
+            engine.postRun();
+
+            console.log(
+              "POSTMESSAGE_AFTER",
+              engine.postMessage.toString().slice(0, 200)
+            );
+
+            function ensureDir(dir) {
+              const normalized = path.posix.resolve("/", dir);
+              let current = "/";
+
+              for (const part of normalized.split("/").filter(Boolean)) {
+                current = path.posix.join(current, part);
+
+                try {
+                  engine.FS.stat(current);
+                } catch {
+                  engine.FS.mkdir(current);
+                }
+              }
+            }
+
+            const evalDirs = [
+              "/evaldata",
+              path.join(__dirname, "evaldata")
+            ];
+
+            for (const dir of evalDirs) {
+              ensureDir(dir);
+            }
+
+            for (const file of [
+              "nn.bin",
+              "progress.bin",
+              "eval_options.txt",
+              "tag.json"
+            ]) {
+              const data = fs.readFileSync(
+                path.join(__dirname, "evaldata", file)
+              );
+
+              for (const dir of evalDirs) {
+                engine.FS.writeFile(
+                  path.posix.join(dir, file),
+                  data
+                );
+              }
+            }
+
+            const usiok = waitFor(
+              line => line === "usiok",
+              "usiok",
+              60000
+            );
+
+            if (!lines.includes("usiok")) {
+              engine.postMessage("usi");
+            }
+
+            await usiok;
+            console.log("USI_HANDSHAKE_OK");
+
+            engine.postMessage("setoption name USI_Hash value 64");
+            engine.postMessage("setoption name Threads value 1");
+            engine.postMessage("setoption name EvalDir value evaldata");
+            engine.postMessage("setoption name FV_SCALE value 24");
+            engine.postMessage("setoption name MinimumThinkingTime value 1");
+            engine.postMessage("setoption name RoundUpToFullSecond value false");
+            const readyok = waitFor(
+              line => line === "readyok",
+              "readyok",
+              120000
+            );
+
+            engine.postMessage("isready");
+            await readyok;
+            console.log("USI_READY_OK");
+
+            const evalLine = waitFor(
+              line => /^eval\s*=/.test(line),
+              "eval command",
+              30000
+            );
+
+            engine.postMessage("e");
+
+            const evalResult = await evalLine;
+            console.log("USI_EVAL_OK:", evalResult);
+
+            engine.postMessage("position startpos");
+
+            const bestmove = waitFor(
+              line => /^bestmove\s+\S+/.test(line),
+              "bestmove after go movetime 1000",
+              30000
+            );
+
+            engine.postMessage("go movetime 1000");
+
+            const result = await bestmove;
+            console.log("USI_SMOKE_TEST_OK:", result);
+
+            engine.postMessage("quit");
+            await new Promise(resolve => setTimeout(resolve, 100));
+            process.exit(0);
+          }
+
+          main().catch(error => {
+            console.error("USI_SMOKE_TEST_FAILED:", error);
+            process.exit(1);
+          });
+          NODE
+
+          timeout 240s node smoke-test.cjs
