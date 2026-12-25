@@ -1,5 +1,5 @@
 import './style.css';
-import { importKIF, pieceTypeToStringForBoard } from 'tsshogi';
+import { pieceTypeToStringForBoard } from 'tsshogi';
 import {
   ENGINE_CONFIGS,
   ENGINE_STORAGE_KEY,
@@ -16,6 +16,22 @@ import {
   subscribeEvalStoreChanges,
 } from './eval-store.js';
 import {
+  ANALYSIS_RELOAD_STATE_KEY,
+  SAMPLE_GAME_KIF,
+  STANDARD_STARTPOS_SFEN,
+  buildPositionCommand,
+  createInitialGameRecord,
+  createRecordFromSfen,
+  decodeKifuFileBuffer,
+  deleteSavedKifuEntry,
+  exportRecordToKif,
+  extractMovesUpToCurrentPly,
+  formatSavedKifuTimestamp,
+  loadSavedKifus,
+  parseKifuInput,
+  saveKifuEntry,
+} from './kifu-io.js';
+import {
   DEFAULT_STRATEGY_ID,
   MIGISHIKEN_CONFIG,
   STRATEGY_OPTIONS,
@@ -29,15 +45,7 @@ import {
 
 const app = document.querySelector('#app');
 
-const initialKIF = [
-  '手合割：平手',
-  '先手：先手',
-  '後手：後手',
-  '手数----指手---------消費時間--'
-].join('\n');
-
-const record = importKIF(initialKIF);
-if (record instanceof Error) throw record;
+let record = createInitialGameRecord();
 
 const pieceNames = {
   pawn: '歩',
@@ -169,6 +177,11 @@ let pauseRequested = false;
 let resumeRequestedAfterInit = false;
 let pauseWatchdog = null;
 let diagnosticsOpen = false;
+let kifuInputText = '';
+let kifuSaveTitle = '';
+let kifuNotice = null;
+let savedKifus = loadSavedKifus();
+let hasLoadedKifu = false;
 
 function terminateRawEngine(targetEngine, listener = null, { immediate = false } = {}) {
   if (!targetEngine) return Promise.resolve();
@@ -245,6 +258,7 @@ function disposeEngine({ immediate = false } = {}) {
 function savePausedGameSession() {
   const session = {
     version: 1,
+    initialSfen: record.initialPosition.sfen,
     moves: [...moveHistory],
     playerColor,
     thinkTime: selectedThinkTime,
@@ -282,6 +296,11 @@ function loadPausedGameSession() {
           /^(?:[1-9][a-i][1-9][a-i]\+?|[PLNSGBR]\*[1-9][a-i])$/.test(usi)
       );
 
+    const validInitialSfen =
+      session?.initialSfen === undefined ||
+      (typeof session.initialSfen === 'string' &&
+        session.initialSfen.trim().length > 0);
+
     const validStrategy =
       session?.strategy === undefined ||
       Object.hasOwn(STRATEGY_OPTIONS, session.strategy);
@@ -295,6 +314,7 @@ function loadPausedGameSession() {
       session.gameStarted !== true ||
       session.gamePaused !== true ||
       !validMoves ||
+      !validInitialSfen ||
       !['black', 'white'].includes(session.playerColor) ||
       !VALID_THINK_TIMES.includes(session.thinkTime) ||
       !validEngineId ||
@@ -324,7 +344,9 @@ function restorePausedGameSession() {
   if (!session) return false;
 
   try {
-    record.clear();
+    record = session.initialSfen
+      ? createRecordFromSfen(session.initialSfen)
+      : createInitialGameRecord();
 
     for (const usi of session.moves) {
       const move = record.position.createMoveByUSI(usi);
@@ -335,6 +357,9 @@ function restorePausedGameSession() {
     }
 
     moveHistory = [...session.moves];
+    hasLoadedKifu =
+      session.initialSfen !== undefined &&
+      session.initialSfen !== STANDARD_STARTPOS_SFEN;
     playerColor = session.playerColor;
     selectedThinkTime = session.thinkTime;
     selectedEngineId = session.engineId;
@@ -360,8 +385,9 @@ function restorePausedGameSession() {
   } catch (error) {
     console.error('対局状態の復元に失敗しました:', error);
 
-    record.clear();
+    record = createInitialGameRecord();
     moveHistory = [];
+    hasLoadedKifu = false;
     gameStarted = false;
     gamePaused = false;
     pauseRequested = false;
@@ -500,8 +526,10 @@ if (pauseWatchdog !== null) {
 
 // 終了画面から対局設定に戻る
 function returnToGameSetup() {
-  record.clear();
+  record = createInitialGameRecord();
   moveHistory = [];
+  hasLoadedKifu = false;
+  kifuNotice = null;
   setEvaluationText('—');
 
   clearSelection();
@@ -556,8 +584,10 @@ if (pauseWatchdog !== null) {
   clearTimeout(pauseWatchdog);
   pauseWatchdog = null;
 }
-  record.clear();
+  record = createInitialGameRecord();
   moveHistory = [];
+  hasLoadedKifu = false;
+  kifuNotice = null;
   clearSelection();
   gameStarted = false;
 
@@ -579,8 +609,9 @@ function takeBack() {
   return;
 }
 
-  // 先手なら最低2手、後手ならAIの初手も含めて最低3手必要
-  const minimumMoves = playerColor === 'black' ? 2 : 3;
+  // 初期局面と同じ手番なら最低2手、逆手番なら初手も含めて最低3手必要
+  const minimumMoves =
+    record.initialPosition.color === playerColor ? 2 : 3;
 
   if (moveHistory.length < minimumMoves) {
     message = 'まだ取り消せる着手がありません。';
@@ -598,8 +629,9 @@ function takeBack() {
     const move = record.position.createMoveByUSI(usi);
 
     if (!move || !record.append(move)) {
-      record.clear();
+      record = createInitialGameRecord();
       moveHistory = [];
+      hasLoadedKifu = false;
       clearSelection();
       gameStarted = false;
 
@@ -1716,6 +1748,16 @@ function createApp() {
     overlay.appendChild(makeElement('h2', 'game-over-title', gameOverTitle));
     overlay.appendChild(makeElement('p', 'game-over-detail', gameOverDetail));
 
+    const overlayActions = makeElement('div', 'game-over-actions');
+
+    const saveAfterGameButton = makeElement(
+      'button',
+      'game-over-save-button',
+      'この棋譜を保存'
+    );
+    saveAfterGameButton.type = 'button';
+    saveAfterGameButton.addEventListener('click', handleSaveCurrentKifu);
+
     const returnButton = makeElement(
       'button',
       'game-over-button',
@@ -1724,7 +1766,9 @@ function createApp() {
     returnButton.type = 'button';
     returnButton.addEventListener('click', returnToGameSetup);
 
-    overlay.appendChild(returnButton);
+    overlayActions.appendChild(saveAfterGameButton);
+    overlayActions.appendChild(returnButton);
+    overlay.appendChild(overlayActions);
     boardArea.appendChild(overlay);
   }
 
@@ -1836,6 +1880,21 @@ function createApp() {
 
     if (!engineReady || aiThinking || ignoreNextBestmove) return;
 
+    if (record.current.ply < record.length) {
+      record.removeNextMove();
+      moveHistory = extractMovesUpToCurrentPly(record);
+    }
+
+    if (!hasLegalMove()) {
+      kifuNotice = {
+        text: 'この局面は合法手がありません。手数を戻すか、別の棋譜を読み込んでください。',
+        tone: 'error',
+      };
+      message = 'この局面は合法手がありません。手数を戻すか、初期局面に戻してください。';
+      render();
+      return;
+    }
+
     setEvaluationText('—');
     gameStarted = true;
 
@@ -1845,7 +1904,7 @@ function createApp() {
       return;
     }
 
-    message = 'AIが初手を考えています。';
+    message = 'AIが手を考えています。';
     render();
     requestAiMove();
   });
@@ -1861,7 +1920,7 @@ function createApp() {
     pauseRequested ||
     aiThinking ||
     pendingPromotion ||
-    moveHistory.length < (playerColor === 'black' ? 2 : 3) ||
+    moveHistory.length < (record.initialPosition.color === playerColor ? 2 : 3) ||
     gameOver;
   waitButton.addEventListener('click', takeBack);
   secondaryActions.appendChild(waitButton);
@@ -2028,6 +2087,7 @@ function createApp() {
   });
 
   controlColumn.appendChild(controls);
+  controlColumn.appendChild(createKifuPanel());
 
   workspace.appendChild(boardColumn);
   workspace.appendChild(controlColumn);
@@ -2040,9 +2100,585 @@ function createApp() {
   return pageShell;
 }
 
+function canEditKifuAtSetup() {
+  return (
+    !aiThinking &&
+    !pauseRequested &&
+    !engineSwitching &&
+    !ignoreNextBestmove &&
+    !resumeRequestedAfterInit &&
+    (!gameStarted || gamePaused || gameOver)
+  );
+}
+
+function canNavigateKifuInSetup() {
+  return (
+    !gameStarted &&
+    !gamePaused &&
+    !gameOver &&
+    !aiThinking &&
+    !pauseRequested &&
+    !engineSwitching &&
+    record.length > 0
+  );
+}
+
+function applyLoadedKifuResult(parsed, sourceLabel) {
+  if (!canEditKifuAtSetup()) {
+    kifuNotice = {
+      text: '対局中は棋譜を読み込めません。中断または投了してから操作してください。',
+      tone: 'error',
+    };
+    render();
+    return false;
+  }
+
+  if (gamePaused || gameOver) {
+    gameStarted = false;
+    gamePaused = false;
+    pauseRequested = false;
+    resumeRequestedAfterInit = false;
+    gameOver = false;
+    gameOverTitle = '';
+    gameOverDetail = '';
+    clearPausedGameSession();
+    if (pauseWatchdog !== null) {
+      clearTimeout(pauseWatchdog);
+      pauseWatchdog = null;
+    }
+  }
+
+  record = parsed.record;
+  moveHistory = [...parsed.moveHistory];
+  hasLoadedKifu = true;
+  clearSelection();
+  setEvaluationText('—');
+
+  const specialSuffix = parsed.stoppedAtSpecialMove
+    ? `（※「${parsed.stoppedAtSpecialMove}」の手前まで読込）`
+    : '';
+
+  const baseNotice =
+    parsed.totalMoves === 0
+      ? `「${sourceLabel}」を読み込みました（${parsed.formatLabel}・開始局面 / 次は${currentPlayerName()}）。`
+      : `「${sourceLabel}」を読み込みました（${parsed.formatLabel}・全${parsed.totalMoves}手 / 次は${currentPlayerName()}）。`;
+
+  kifuNotice = {
+    text: `${baseNotice}${specialSuffix}`,
+    tone: 'success',
+  };
+
+  message =
+    parsed.totalMoves === 0
+      ? `局面を読み込みました（${currentPlayerName()}の番）。「対局を開始」で対局できます。`
+      : `${parsed.totalMoves}手目まで読み込みました（次は${currentPlayerName()}の番）。手数を選んで「対局を開始」を押してください。`;
+
+  setAIStatus('棋譜読み込み済み');
+  addDiagnostic(`棋譜読込: ${sourceLabel} (${parsed.formatLabel}, ${parsed.totalMoves}手)`);
+  render();
+  return true;
+}
+
+function handleLoadKifuFromText(rawText = kifuInputText, sourceLabel = '入力テキスト') {
+  if (!canEditKifuAtSetup()) {
+    kifuNotice = {
+      text: '対局中は棋譜を読み込めません。',
+      tone: 'error',
+    };
+    render();
+    return;
+  }
+
+  try {
+    const parsed = parseKifuInput(rawText);
+    applyLoadedKifuResult(parsed, sourceLabel);
+  } catch (error) {
+    kifuNotice = {
+      text: `棋譜を読み込めませんでした：${error?.message || '形式を確認してください。'}`,
+      tone: 'error',
+    };
+    render();
+  }
+}
+
+async function handleLoadKifuFile(event) {
+  const file = event.target?.files?.[0];
+  if (!file) return;
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const text = decodeKifuFileBuffer(buffer);
+    kifuInputText = text;
+    const parsed = parseKifuInput(text);
+    applyLoadedKifuResult(parsed, file.name);
+  } catch (error) {
+    kifuNotice = {
+      text: `ファイルを読み込めませんでした：${error?.message || '形式を確認してください。'}`,
+      tone: 'error',
+    };
+    render();
+  } finally {
+    if (event.target) {
+      event.target.value = '';
+    }
+  }
+}
+
+function navigateLoadedKifu(targetPly) {
+  if (!canNavigateKifuInSetup()) return;
+
+  const clamped = Math.max(0, Math.min(record.length, Number(targetPly) || 0));
+  record.goto(clamped);
+  moveHistory = extractMovesUpToCurrentPly(record);
+  clearSelection();
+  setEvaluationText('—');
+
+  message =
+    clamped === 0
+      ? `開始局面（${currentPlayerName()}の番）です。「対局を開始」を押してください。`
+      : `${clamped}手目（${record.current.displayText}）に移動しました。次は${currentPlayerName()}の番です。`;
+
+  render();
+}
+
+function resetToFlatBoard() {
+  if (!canEditKifuAtSetup()) return;
+
+  if (gamePaused || gameOver) {
+    gameStarted = false;
+    gamePaused = false;
+    pauseRequested = false;
+    resumeRequestedAfterInit = false;
+    gameOver = false;
+    gameOverTitle = '';
+    gameOverDetail = '';
+    clearPausedGameSession();
+    if (pauseWatchdog !== null) {
+      clearTimeout(pauseWatchdog);
+      pauseWatchdog = null;
+    }
+  }
+
+  record = createInitialGameRecord();
+  moveHistory = [];
+  hasLoadedKifu = false;
+  clearSelection();
+  setEvaluationText('—');
+
+  kifuNotice = {
+    text: '平手の初期局面に戻しました。',
+    tone: 'info',
+  };
+  message = '先手・後手を選んで「対局を開始」を押してください。';
+  setAIStatus('対局開始待ち');
+  render();
+}
+
+function handleSaveCurrentKifu() {
+  try {
+    const { entry, entries } = saveKifuEntry({
+      title: kifuSaveTitle,
+      record,
+      playerColor,
+    });
+    savedKifus = entries;
+    kifuSaveTitle = '';
+    kifuNotice = {
+      text: `棋譜「${entry.title}」を保存しました。下のリストからいつでも呼び出せます。`,
+      tone: 'success',
+    };
+  } catch (error) {
+    kifuNotice = {
+      text: `棋譜を保存できませんでした：${error?.message || String(error)}`,
+      tone: 'error',
+    };
+  }
+  render();
+}
+
+function handleRecallSavedKifu(entry) {
+  if (!entry) return;
+  kifuInputText = entry.kifText;
+  handleLoadKifuFromText(entry.kifText, entry.title);
+}
+
+function handleDeleteSavedKifu(id) {
+  try {
+    savedKifus = deleteSavedKifuEntry(id);
+    kifuNotice = {
+      text: '保存された棋譜を削除しました。',
+      tone: 'info',
+    };
+  } catch (error) {
+    kifuNotice = {
+      text: `削除に失敗しました：${error?.message || String(error)}`,
+      tone: 'error',
+    };
+  }
+  render();
+}
+
+async function handleCopyCurrentKif() {
+  const kifText = exportRecordToKif(record);
+
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(kifText);
+    } else {
+      const temp = document.createElement('textarea');
+      temp.value = kifText;
+      temp.style.position = 'fixed';
+      temp.style.opacity = '0';
+      document.body.appendChild(temp);
+      temp.select();
+      document.execCommand('copy');
+      temp.remove();
+    }
+
+    kifuNotice = {
+      text: `現在の棋譜（${record.length}手）をKIF形式でコピーしました。`,
+      tone: 'success',
+    };
+  } catch {
+    kifuInputText = kifText;
+    kifuNotice = {
+      text: 'クリップボードにコピーできなかったため、下の入力欄にKIFを出力しました。',
+      tone: 'info',
+    };
+  }
+
+  render();
+}
+
+function handleDownloadCurrentKif() {
+  try {
+    const kifText = exportRecordToKif(record);
+    const blob = new Blob([kifText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    link.href = url;
+    link.download = `shogi-${stamp}.kif`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+
+    kifuNotice = {
+      text: `KIFファイル（shogi-${stamp}.kif）を保存しました。`,
+      tone: 'success',
+    };
+  } catch (error) {
+    kifuNotice = {
+      text: `KIFファイルを作成できませんでした：${error?.message || String(error)}`,
+      tone: 'error',
+    };
+  }
+  render();
+}
+
+function handleOpenInAnalysis() {
+  if (gameStarted && !gamePaused && !gameOver) {
+    const shouldLeave = window.confirm(
+      '対局中です。棋譜解析ページへ移動すると現在の対局は終了します。移動しますか？'
+    );
+    if (!shouldLeave) return;
+  }
+
+  try {
+    const kifText = exportRecordToKif(record);
+    sessionStorage.setItem(
+      ANALYSIS_RELOAD_STATE_KEY,
+      JSON.stringify({
+        version: 1,
+        wasLoaded: true,
+        loadedKifuText: kifText,
+        inputText: kifText,
+      })
+    );
+  } catch (error) {
+    console.warn('解析画面への棋譜引き継ぎに失敗しました:', error);
+  }
+
+  window.location.href = './analysis.html';
+}
+
+function createKifuPanel() {
+  const panel = makeElement('section', 'panel-card kifu-card');
+  const editable = canEditKifuAtSetup();
+  const navigable = canNavigateKifuInSetup();
+
+  const header = makeElement('div', 'kifu-card-header');
+  header.appendChild(makeElement('h2', 'panel-heading', '棋譜の呼び出し・読み込み'));
+  header.appendChild(
+    makeElement(
+      'span',
+      'controls-lock-note',
+      editable ? '読込・呼出可能' : '対局中は保存のみ'
+    )
+  );
+  panel.appendChild(header);
+
+  if (kifuNotice?.text) {
+    const noticeEl = makeElement(
+      'div',
+      `kifu-notice kifu-notice--${kifuNotice.tone || 'info'}`,
+      kifuNotice.text
+    );
+    noticeEl.setAttribute('role', 'status');
+    noticeEl.setAttribute('aria-live', 'polite');
+    panel.appendChild(noticeEl);
+  }
+
+  // --- 開始前の局面移動（棋譜が1手以上あるとき） ---
+  if (navigable) {
+    const navSection = makeElement('div', 'kifu-subsection');
+    const navHeader = makeElement('div', 'kifu-subtitle-row');
+    navHeader.appendChild(makeElement('h3', 'kifu-subtitle', '開始局面の選択'));
+    navHeader.appendChild(
+      makeElement(
+        'span',
+        'kifu-ply-summary tabular-nums',
+        `${record.current.ply} / ${record.length}手目`
+      )
+    );
+    navSection.appendChild(navHeader);
+
+    const navButtons = makeElement('div', 'kifu-nav-grid');
+    const firstBtn = makeElement('button', 'kifu-mini-btn', '最初');
+    firstBtn.type = 'button';
+    firstBtn.disabled = record.current.ply === 0;
+    firstBtn.addEventListener('click', () => navigateLoadedKifu(0));
+
+    const prevBtn = makeElement('button', 'kifu-mini-btn', '◀ 戻る');
+    prevBtn.type = 'button';
+    prevBtn.disabled = record.current.ply === 0;
+    prevBtn.addEventListener('click', () =>
+      navigateLoadedKifu(record.current.ply - 1)
+    );
+
+    const nextBtn = makeElement('button', 'kifu-mini-btn', '進む ▶');
+    nextBtn.type = 'button';
+    nextBtn.disabled = record.current.ply >= record.length;
+    nextBtn.addEventListener('click', () =>
+      navigateLoadedKifu(record.current.ply + 1)
+    );
+
+    const lastBtn = makeElement('button', 'kifu-mini-btn', '最後');
+    lastBtn.type = 'button';
+    lastBtn.disabled = record.current.ply >= record.length;
+    lastBtn.addEventListener('click', () => navigateLoadedKifu(record.length));
+
+    navButtons.append(firstBtn, prevBtn, nextBtn, lastBtn);
+    navSection.appendChild(navButtons);
+
+    const plySelect = makeElement('select', 'kifu-ply-select');
+    plySelect.setAttribute('aria-label', '開始する手数を選択');
+    for (const node of record.moves) {
+      const opt = document.createElement('option');
+      opt.value = String(node.ply);
+      opt.textContent =
+        node.ply === 0
+          ? '0手目：開始局面'
+          : `${node.ply}手目：${node.displayText}`;
+      plySelect.appendChild(opt);
+    }
+    plySelect.value = String(record.current.ply);
+    plySelect.addEventListener('change', () => {
+      navigateLoadedKifu(Number(plySelect.value));
+    });
+    navSection.appendChild(plySelect);
+
+    panel.appendChild(navSection);
+  }
+
+  // --- 現在の棋譜を保存・出力 ---
+  const saveSection = makeElement('div', 'kifu-subsection');
+  saveSection.appendChild(makeElement('h3', 'kifu-subtitle', '現在の棋譜を保存・出力'));
+
+  const saveRow = makeElement('div', 'kifu-save-row');
+  const titleInput = makeElement('input', 'kifu-text-input');
+  titleInput.type = 'text';
+  titleInput.id = 'kifu-save-title';
+  titleInput.placeholder = '棋譜名（省略時は日時で保存）';
+  titleInput.maxLength = 60;
+  titleInput.value = kifuSaveTitle;
+  titleInput.setAttribute('aria-label', '保存する棋譜の名前');
+  titleInput.addEventListener('input', () => {
+    kifuSaveTitle = titleInput.value;
+  });
+
+  const saveButton = makeElement('button', 'kifu-btn kifu-btn--accent', '保存');
+  saveButton.type = 'button';
+  saveButton.addEventListener('click', handleSaveCurrentKifu);
+  saveRow.append(titleInput, saveButton);
+  saveSection.appendChild(saveRow);
+
+  const exportRow = makeElement('div', 'kifu-export-row');
+  const copyBtn = makeElement('button', 'kifu-mini-btn', 'KIFコピー');
+  copyBtn.type = 'button';
+  copyBtn.addEventListener('click', handleCopyCurrentKif);
+
+  const downloadBtn = makeElement('button', 'kifu-mini-btn', 'KIF保存');
+  downloadBtn.type = 'button';
+  downloadBtn.addEventListener('click', handleDownloadCurrentKif);
+
+  const analyzeBtn = makeElement('button', 'kifu-mini-btn', '棋譜解析へ');
+  analyzeBtn.type = 'button';
+  analyzeBtn.addEventListener('click', handleOpenInAnalysis);
+
+  exportRow.append(copyBtn, downloadBtn, analyzeBtn);
+  saveSection.appendChild(exportRow);
+  panel.appendChild(saveSection);
+
+  // --- 保存した棋譜の呼び出し ---
+  const recallSection = makeElement('div', 'kifu-subsection');
+  const recallHeader = makeElement('div', 'kifu-subtitle-row');
+  recallHeader.appendChild(makeElement('h3', 'kifu-subtitle', '保存した棋譜を呼び出す'));
+  recallHeader.appendChild(
+    makeElement('span', 'kifu-count-badge tabular-nums', `${savedKifus.length}件`)
+  );
+  recallSection.appendChild(recallHeader);
+
+  if (savedKifus.length === 0) {
+    recallSection.appendChild(
+      makeElement(
+        'p',
+        'kifu-empty-note',
+        '保存された棋譜はまだありません。「保存」から現在の棋譜を登録できます。'
+      )
+    );
+  } else {
+    const savedList = makeElement('div', 'kifu-saved-list');
+    for (const entry of savedKifus) {
+      const item = makeElement('div', 'kifu-saved-item');
+
+      const metaBox = makeElement('div', 'kifu-saved-meta');
+      metaBox.appendChild(makeElement('div', 'kifu-saved-title', entry.title));
+      const ts = formatSavedKifuTimestamp(entry.savedAt);
+      const subParts = [`${entry.plyCount}手`];
+      if (ts) subParts.push(ts);
+      metaBox.appendChild(
+        makeElement('div', 'kifu-saved-sub tabular-nums', subParts.join(' · '))
+      );
+
+      const itemActions = makeElement('div', 'kifu-saved-actions');
+      const recallBtn = makeElement('button', 'kifu-mini-btn kifu-mini-btn--accent', '呼出');
+      recallBtn.type = 'button';
+      recallBtn.disabled = !editable;
+      recallBtn.setAttribute('aria-label', `${entry.title}を呼び出す`);
+      recallBtn.addEventListener('click', () => handleRecallSavedKifu(entry));
+
+      const deleteBtn = makeElement('button', 'kifu-mini-btn kifu-mini-btn--danger', '削除');
+      deleteBtn.type = 'button';
+      deleteBtn.setAttribute('aria-label', `${entry.title}を削除`);
+      deleteBtn.addEventListener('click', () => handleDeleteSavedKifu(entry.id));
+
+      itemActions.append(recallBtn, deleteBtn);
+      item.append(metaBox, itemActions);
+      savedList.appendChild(item);
+    }
+    recallSection.appendChild(savedList);
+  }
+  panel.appendChild(recallSection);
+
+  // --- 棋譜の読み込み（ファイル / テキスト貼り付け） ---
+  const loadSection = makeElement('div', 'kifu-subsection');
+  loadSection.appendChild(makeElement('h3', 'kifu-subtitle', '棋譜を読み込む'));
+
+  const fileRow = makeElement('div', 'kifu-file-row');
+  const fileLabel = makeElement(
+    'label',
+    `kifu-file-label${editable ? '' : ' is-disabled'}`
+  );
+  fileLabel.textContent = 'ファイルから読込 (.kif / .csa / .jkf)';
+  const fileInput = document.createElement('input');
+  fileInput.type = 'file';
+  fileInput.accept = '.kif,.kifu,.ki2,.csa,.jkf,.usi,.sfen,.txt';
+  fileInput.className = 'kifu-file-input';
+  fileInput.disabled = !editable;
+  fileInput.addEventListener('change', handleLoadKifuFile);
+  fileLabel.appendChild(fileInput);
+
+  const resetBtn = makeElement('button', 'kifu-mini-btn', '平手に戻す');
+  resetBtn.type = 'button';
+  resetBtn.disabled =
+    !editable || (!hasLoadedKifu && record.length === 0 && moveHistory.length === 0);
+  resetBtn.addEventListener('click', resetToFlatBoard);
+
+  fileRow.append(fileLabel, resetBtn);
+  loadSection.appendChild(fileRow);
+
+  const textarea = makeElement('textarea', 'kifu-textarea');
+  textarea.id = 'kifu-load-input';
+  textarea.rows = 4;
+  textarea.spellcheck = false;
+  textarea.disabled = !editable;
+  textarea.placeholder =
+    'KIF / KI2 / CSA / JKF / USI / SFEN を貼り付けて読み込めます';
+  textarea.value = kifuInputText;
+  textarea.setAttribute('aria-label', '読み込む棋譜テキスト');
+  textarea.addEventListener('input', () => {
+    kifuInputText = textarea.value;
+  });
+  loadSection.appendChild(textarea);
+
+  const loadActions = makeElement('div', 'kifu-load-actions');
+  const loadBtn = makeElement('button', 'kifu-btn kifu-btn--accent', '棋譜を読み込む');
+  loadBtn.type = 'button';
+  loadBtn.disabled = !editable;
+  loadBtn.addEventListener('click', () => handleLoadKifuFromText());
+
+  const sampleBtn = makeElement('button', 'kifu-mini-btn', 'サンプル');
+  sampleBtn.type = 'button';
+  sampleBtn.disabled = !editable;
+  sampleBtn.addEventListener('click', () => {
+    kifuInputText = SAMPLE_GAME_KIF;
+    handleLoadKifuFromText(SAMPLE_GAME_KIF, 'サンプル棋譜');
+  });
+
+  const clearBtn = makeElement('button', 'kifu-mini-btn', 'クリア');
+  clearBtn.type = 'button';
+  clearBtn.disabled = !editable || !kifuInputText;
+  clearBtn.addEventListener('click', () => {
+    kifuInputText = '';
+    kifuNotice = null;
+    render();
+  });
+
+  loadActions.append(loadBtn, sampleBtn, clearBtn);
+  loadSection.appendChild(loadActions);
+  panel.appendChild(loadSection);
+
+  return panel;
+}
+
 function render() {
+  const activeEl = document.activeElement;
+  const activeId = activeEl?.id;
+  const shouldRestoreFocus =
+    activeId === 'kifu-save-title' || activeId === 'kifu-load-input';
+  const selectionStart = shouldRestoreFocus ? activeEl.selectionStart : null;
+  const selectionEnd = shouldRestoreFocus ? activeEl.selectionEnd : null;
+
   app.replaceChildren(createApp());
   syncDiagnosticSection();
+
+  if (shouldRestoreFocus) {
+    const restored = document.getElementById(activeId);
+    if (restored) {
+      restored.focus({ preventScroll: true });
+      if (
+        typeof selectionStart === 'number' &&
+        typeof selectionEnd === 'number' &&
+        typeof restored.setSelectionRange === 'function'
+      ) {
+        restored.setSelectionRange(selectionStart, selectionEnd);
+      }
+    }
+  }
 }
 
 restorePausedGameSession();
@@ -2198,9 +2834,7 @@ function requestAiMove() {
     config: MIGISHIKEN_CONFIG,
   });
 
-  const positionCommand = moveHistory.length > 0
-    ? `position startpos moves ${moveHistory.join(' ')}`
-    : 'position startpos';
+  const positionCommand = buildPositionCommand(record, moveHistory);
 
   activeAiSearch = {
     phase: 'primary',
